@@ -1,4 +1,4 @@
-const key='spring-schedule-b8a1cba92e4b6502';
+const key='spring-schedule-7d7020c8e4d55496';
 const files=['./game.html','./game.webmanifest','./game-icon.svg'];
 self.addEventListener('install',event=>{
   event.waitUntil(caches.open(key).then(cache=>cache.addAll(files.map(url=>new Request(url,{cache:'reload'})))));
