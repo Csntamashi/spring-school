@@ -498,214 +498,7 @@ function dinnerTime(person) {
 
 return {DAY, calendar, subjects, events, academicDay, periods, targetMinute, agenda, dinnerTime};
 })();
-const m4 = (() => {
-const {DAY} = m3;
-
-const limits = { beliefs: 72, evidence: 4, topics: 32 };
-const lifetimes = { presence: 3, activity: 12, together: 18, invitation: 5, schedule: 7, attitude: 24,
-  interest: 95, habit: 45, reliability: 45, boundary: 60, friendship: 45, membership: 38,
-  dispute: 25, promise: 90, relationship: 60, feeling: 21, profile: 30, course: 5, contact: 1095 };
-const informationTypes = Object.freeze(Object.keys(lifetimes));
-
-function mind(person) {
-  return person.mind ??= { beliefs: {}, commitments: {}, told: {}, personalGroups: {}, questions: {} };
-}
-
-// Confidence attaches to interpretations of a slot, not to the person who holds them.
-// A passed message keeps the original root even when the immediate speaker changes.
-function claimKey(claim) {
-  return JSON.stringify([claim.type, claim.subject, claim.object ?? null, claim.scope ?? null]);
-}
-
-function score(alternative) {
-  return 1 - alternative.evidence.reduce((remaining, row) => remaining * (1 - row.weight), 1);
-}
-
-function assessment(belief) {
-  if (!belief) return null;
-  const options = belief.options.map(row => ({ value: row.value, confidence: +score(row).toFixed(3),
-    confirmed: row.evidence.some(e => ['experienced', 'confirmed'].includes(e.method) && e.weight >= 0.80) }))
-    .sort((a, b) => b.confidence - a.confidence);
-  const best = options[0];
-  const doubted = !best || best.confidence < 0.44 || best.confidence - (options[1]?.confidence ?? 0) < 0.14;
-  return { status: doubted ? 'uncertain' : best.confirmed ? 'confirmed' : 'accepted', value: doubted ? null : best.value,
-    confidence: best?.confidence ?? 0, conflict: options.length > 1, options };
-}
-
-function known(person, key, now) {
-  const belief = person.mind?.beliefs[key];
-  return belief && belief.until >= now ? assessment(belief) : null;
-}
-
-function sourceWeight(person, method, actor, depth, completeness) {
-  const trust = (person.relations[actor]?.trust ?? 0) / 100;
-  const weights = { experienced: 0.94, observed: 0.76, inferred: 0.43, overheard: 0.42,
-    told: (0.49 + trust * 0.36) * 0.87 ** Math.max(0, depth - 1), confirmed: 0.89 };
-  return +(weights[method] * completeness).toFixed(3);
-}
-
-function receiveEvidence(person, signal, at, { correction = true } = {}) {
-  const { claim, source, method, importance = 1, completeness = 1 } = signal;
-  if (!Object.hasOwn(lifetimes, claim.type) || source.at > at || source.occurred > source.at ||
-      (claim.expires !== undefined && claim.expires < at)) return null;
-  const state = mind(person);
-  const key = claimKey(claim);
-  const previous = state.beliefs[key];
-  const before = known(person, key, at);
-  const direct = method === 'confirmed' || method === 'experienced';
-  if (previous && !correction && before?.value !== null && before?.value !== undefined && before.value !== claim.value) return null;
-  const priorRoot = previous?.options.flatMap(row => row.evidence).find(row => row.root === source.root);
-  const weight = sourceWeight(person, method, source.actor, source.depth, completeness);
-  if (!weight || (priorRoot && (!direct || priorRoot.weight >= weight))) return null;
-  const belief = previous?.until >= at ? previous : { key, claim: {
-    type: claim.type, subject: claim.subject, object: claim.object ?? null, scope: claim.scope ?? null
-  }, first: at, importance, options: [] };
-  if (priorRoot) {
-    for (const row of belief.options) row.evidence = row.evidence.filter(item => item.root !== source.root);
-    belief.options = belief.options.filter(row => row.evidence.length);
-  }
-  if (correction && direct) {
-    for (const row of belief.options) {
-      if (row.value === claim.value) continue;
-      for (const item of row.evidence) item.weight = +(item.weight * (item.method === 'experienced' ? 0.61 : 0.32)).toFixed(3);
-    }
-  }
-  const alternative = belief.options.find(row => row.value === claim.value) ?? { value: claim.value, evidence: [] };
-  alternative.evidence.push({ ...source, method, weight, privacy: signal.privacy, completeness, at });
-  alternative.evidence.sort((a, b) => b.weight - a.weight || b.at - a.at);
-  alternative.evidence.splice(limits.evidence);
-  if (!belief.options.includes(alternative)) belief.options.push(alternative);
-  belief.options.sort((a, b) => score(b) - score(a));
-  belief.options.splice(3);
-  belief.last = at;
-  belief.until = claim.expires ?? at + lifetimes[claim.type] * DAY;
-  belief.importance = Math.max(importance, belief.importance);
-  state.beliefs[key] = belief;
-  const after = assessment(belief);
-  if (after.status !== 'uncertain') delete state.questions[key];
-  trimBeliefs(state);
-  return { key, before, after, method, source };
-}
-
-function trimBeliefs(state) {
-  const beliefs = Object.values(state.beliefs);
-  if (beliefs.length <= limits.beliefs) return;
-  beliefs.sort((a, b) => a.importance - b.importance || a.last - b.last);
-  for (const row of beliefs.slice(0, beliefs.length - limits.beliefs)) delete state.beliefs[row.key];
-}
-
-function maintainBeliefs(person, at) {
-  const state = person.mind;
-  if (!state) return;
-  for (const [key, row] of Object.entries(state.beliefs)) if (row.until < at) delete state.beliefs[key];
-  for (const [key, until] of Object.entries(state.told)) if (until < at) delete state.told[key];
-  for (const [key, until] of Object.entries(state.questions)) if (until < at || !state.beliefs[key]) delete state.questions[key];
-  for (const [key, group] of Object.entries(state.personalGroups)) if (at - group.last > 42 * DAY) delete state.personalGroups[key];
-  for (const [key, promise] of Object.entries(state.commitments)) if (promise.until < at) delete state.commitments[key];
-  for (const [key, report] of Object.entries(state.breaches ?? {})) if (report.until < at) delete state.breaches[key];
-}
-
-function sharableBeliefs(person, target, at) {
-  const state = person.mind;
-  if (!state) return [];
-  const rows = [];
-  for (const belief of Object.values(state.beliefs)) {
-    if (belief.until < at || belief.claim.subject === target || belief.claim.type === 'presence') continue;
-    const judgment = assessment(belief);
-    if (judgment.status === 'uncertain') continue;
-    const eligible = belief.options.find(row => row.value === judgment.value).evidence;
-    const item = eligible.find(row => !state.told[row.root + ':' + target] && row.actor !== target &&
-      !row.path?.includes(target) && row.depth < 4);
-    if (!item) continue;
-    rows.push({ belief, judgment, item });
-  }
-  return rows;
-}
-
-function markTold(person, root, target, until) {
-  const told = mind(person).told;
-  told[root + ':' + target] = until;
-  const keys = Object.keys(told);
-  if (keys.length > limits.topics * 4) delete told[keys[0]];
-}
-
-function peerBeliefFactor(person, peer, at) {
-  const result = { interest: 0, attitude: 0, reliability: 0, schedule: 0, evidence: [] };
-  if (!person.mind) return result;
-  const relevant = [];
-  for (const [topic, ownInterest] of Object.entries(person.interests)) {
-    const key = claimKey({ type: 'interest', subject: peer, scope: topic });
-    const judgment = known(person, key, at);
-    if (!judgment || judgment.status === 'uncertain') continue;
-    const belief = person.mind.beliefs[key];
-    const amount = (ownInterest - 0.35) * 12 * (judgment.value === 'uninterested' ? -0.5 : 1);
-    if (amount) relevant.push({ key, value: judgment.value, confidence: judgment.confidence,
-      effect: +(amount * judgment.confidence).toFixed(2),
-      roots: belief.options.find(row => row.value === judgment.value).evidence.map(row => row.root) });
-  }
-  relevant.sort((a, b) => Math.abs(b.effect) - Math.abs(a.effect));
-  if (relevant.length) {
-    result.interest = relevant[0].effect;
-    result.evidence.push(relevant[0]);
-  }
-  for (const type of ['attitude', 'reliability', 'schedule']) {
-    const key = claimKey({ type, subject: peer, object: type === 'attitude' ? person.id : null });
-    const judgment = known(person, key, at);
-    if (!judgment || judgment.status === 'uncertain') continue;
-    const value = judgment.value;
-    const amount = type === 'attitude' ? value === 'dismissive' ? -12 : value === 'friendly' ? 4 : 0 :
-        type === 'reliability' ? value === 'followed' ? 6 : -7 : value === person.position ? 4 : 0;
-    result[type] = +(amount * judgment.confidence).toFixed(2);
-    if (amount) result.evidence.push({ key, value, confidence: judgment.confidence, effect: result[type],
-      roots: person.mind.beliefs[key].options.find(row => row.value === value).evidence.map(row => row.root) });
-  }
-  return result;
-}
-
-return {informationTypes, mind, claimKey, assessment, known, sourceWeight, receiveEvidence, maintainBeliefs, sharableBeliefs, markTold, peerBeliefFactor};
-})();
-const m6 = (() => {
-function earlier(a, b) {
-  return a.at - b.at || a.priority - b.priority || a.seq - b.seq;
-}
-
-function enqueue(queue, event) {
-  let i = queue.length;
-  queue.push(event);
-  while (i > 0) {
-    const parent = (i - 1) >> 1;
-    if (earlier(queue[parent], event) <= 0) break;
-    queue[i] = queue[parent];
-    i = parent;
-  }
-  queue[i] = event;
-}
-
-function dequeue(queue) {
-  const first = queue[0];
-  const last = queue.pop();
-  if (!queue.length) return first;
-  let i = 0;
-  while (i * 2 + 1 < queue.length) {
-    const left = i * 2 + 1;
-    const right = left + 1;
-    const child = right < queue.length && earlier(queue[right], queue[left]) < 0 ? right : left;
-    if (earlier(queue[child], last) >= 0) break;
-    queue[i] = queue[child];
-    i = child;
-  }
-  queue[i] = last;
-  return first;
-}
-
-function random(world) {
-  world.rng = (Math.imul(world.rng, 1664525) + 1013904223) >>> 0;
-  return world.rng / 4294967296;
-}
-
-return {enqueue, dequeue, random};
-})();
-const m9 = (() => {
+const m5 = (() => {
 const settings = new WeakMap();
 
 const DAY = 1440;
@@ -717,7 +510,11 @@ function attachObservation(world, sink) {
 
 function attachNewObserver(world, person) {
   const first = settings.get(world.people[0]);
-  settings.set(person, { config: world.observation, sink: first?.sink });
+  settings.set(person, { config: world.observation, sink: first?.sink, world });
+}
+
+function tracksBurden(person) {
+  return settings.get(person)?.world?.rules.livingBalance;
 }
 
 function capture(person, minute, event) {
@@ -726,7 +523,7 @@ function capture(person, minute, event) {
   if (!config?.player || event.person && event.person !== person.id) return;
   if (!['start','finish','interrupt','arrival','failure','social','reception','appointment','item','resource',
     'groupJoin','groupLeave','schoolEvent','examResult','enrollment','termResult','notice','encounter','invitation','playerReply','exchange',
-    'phone','contact','clubChange','homework','wardrobe','friendship','dateChoice'].includes(event.kind)) return;
+    'phone','contact','clubChange','homework','wardrobe','friendship','dateChoice','campusProgram','programTogether'].includes(event.kind)) return;
   if (event.kind === 'appointment' && !event.known?.includes(person.id)) return;
   if (event.kind === 'reception' && event.level === 'none') return;
   const { kind, type, subtype, actor, from, place, heard, stage, start, end, item, amount, mark, subject, outcome } = event;
@@ -760,7 +557,7 @@ function capture(person, minute, event) {
     if (related.length>60) related.shift();
     if(config.world?.rules.relationshipPlay) summarizeRelationship(config.player,id,note);
   }
-  if (peer && (['social','contact','invitation','appointment','wardrobe','item','phone','friendship'].includes(kind) ||
+  if (peer && (['social','contact','invitation','appointment','wardrobe','item','phone','friendship','programTogether'].includes(kind) ||
       kind==='encounter' && ['arrived','left'].includes(type))) archiveFor(peer,row);
   if(kind==='groupLeave') for(const mate of event.companions??[]) archiveFor(mate.id,
     {at:minute,kind:'groupTogether',type,place,event:'G'+event.gathering,other:mate.id,minutes:mate.minutes});
@@ -769,6 +566,15 @@ function capture(person, minute, event) {
 }
 
 function summarizeRelationship(player,id,row) {
+  if(row.kind==='programTogether') {
+    const result=(player.relationshipSummary??={})[id]??={first:{},latest:{},minutes:0,sessions:0};
+    const key='program:'+row.type;
+    result.first[key]??=row;
+    result.latest[key]=row;
+    result.minutes+=row.minutes;
+    result.sessions++;
+    return;
+  }
   const mark=row.kind==='social' && ['meet','support','help','confess','confirmDating','commit','breakup','date','repair'].includes(row.type)?row.type:
     row.kind==='friendship'?'friendship:'+row.type:row.kind==='contact'&&row.type==='linked'?'contact':
       row.kind==='appointment'&&row.stage==='fulfilled'?'appointment':null;
@@ -807,13 +613,17 @@ function socialEvidence(person, at, peer, type, delta = {}) {
   link.kinds[type] = (link.kinds[type] ?? 0) + 1;
 }
 
-return {attachObservation, attachNewObserver, capture, keepsHistory, keepsRelations, socialDay, socialEvidence};
+return {attachObservation, attachNewObserver, tracksBurden, capture, keepsHistory, keepsRelations, socialDay, socialEvidence};
 })();
-const m8 = (() => {
+const m6 = (() => {
 const {calendar, DAY} = m3;
-const {capture, keepsHistory, socialDay, socialEvidence} = m9;
+const {capture, keepsHistory, socialDay, socialEvidence, tracksBurden} = m5;
 
 const clamp = (value, low = 0, high = 100) => Math.min(high, Math.max(low, value));
+
+function requiresRecovery(state) {
+  return state.sleep >= 92 || state.hunger >= 91 || state.health < 52 && (state.sleep >= 74 || state.hunger >= 76);
+}
 
 const change = {
   sleep: { hunger: 0.055, fatigue: -0.24, sleep: -0.21, comfort: 0.08, stress: -0.065, socialFatigue: -0.12, fun: 0.012 },
@@ -862,6 +672,34 @@ function syncPerson(person, minute) {
   const previous = person.state;
   person.state = projected(person, minute);
   const mode = person.mode;
+  if(tracksBurden(person)) {
+    const stats = person.metrics;
+    const burden = stats.burden ??= { lowHealth:0, continuousSleep:0, longestSleep:0, episodes:0, recoveries:0 };
+    const highSleep = 95;
+    const rate = mode?.type === 'sleep' ? -0.21 : awake.sleep;
+    const crossing = clamp((highSleep-previous.sleep)/rate,0,elapsed);
+    const highMinutes = rate > 0 ? elapsed-crossing : crossing;
+    if (previous.sleep < highSleep) burden.continuousSleep = 0;
+    burden.continuousSleep += highMinutes;
+    burden.longestSleep = Math.max(burden.longestSleep,burden.continuousSleep);
+    if (person.state.sleep < highSleep) burden.continuousSleep = 0;
+    const healthRate = (person.state.health-previous.health)/elapsed;
+    if (previous.health < 55 && person.state.health < 55) burden.lowHealth += elapsed;
+    else if (healthRate !== 0 && (previous.health < 55 || person.state.health < 55))
+      burden.lowHealth += Math.abs(previous.health < 55 ? (55-previous.health)/healthRate :
+        (55-person.state.health)/healthRate);
+    if (person.state.health < 55 && burden.since===undefined) {
+      burden.since=minute;
+      burden.episodes++;
+      capture(person,minute,{kind:'burden',type:'decline',activity:mode?.type,health:person.state.health});
+    }
+    if (person.state.health >= 75 && burden.since!==undefined) {
+      burden.recoveries++;
+      capture(person,minute,{kind:'burden',type:'recovered',since:burden.since,activity:mode?.type,health:person.state.health});
+      delete burden.since;
+    }
+    stats.minHealth=Math.min(stats.minHealth,person.state.health);
+  }
   if (mode) {
     const stats = person.metrics;
     stats.minutes[mode.type] = (stats.minutes[mode.type] ?? 0) + elapsed;
@@ -903,13 +741,17 @@ function record(person, minute, event) {
   }
 }
 
-return {clamp, projected, syncPerson, history, record};
+return {clamp, requiresRecovery, projected, syncPerson, history, record};
 })();
-const m11 = (() => {
+const m9 = (() => {
 const {DAY} = m3;
-const {record} = m8;
+const {record} = m6;
 
 const sharedKinds = ['care','help','share','studyPair','hangout','lunch','groupExchange','date','friend'];
+
+function lastCompanionship(link) {
+  return link?.lastCompanionship ?? link?.lastDepth;
+}
 
 function friendshipOpinion(person, peer, now) {
   const link=person.relations[peer];
@@ -938,19 +780,25 @@ function settleFriendship(world,a,b,event,explicit=false) {
   }
 }
 
-function friendshipStatus(person, peer, now) {
+function friendshipStatus(person, peer, now, balance = false) {
   const confirmed=person.friendships?.[peer];
   if(!confirmed)return null;
   const link=person.relations[peer];
+  if (balance) {
+    const elapsed = now - Math.max(confirmed.since, lastCompanionship(link) ?? confirmed.since);
+    const interval = (confirmed.level === 'close' ? 42 : 28) * DAY;
+    if (elapsed > interval) return 'distant';
+    return confirmed.level;
+  }
   if(now-(link?.last??0)>28*DAY && now-confirmed.since>28*DAY)return 'distant';
   return confirmed.level;
 }
 
-return {friendshipOpinion, settleFriendship, friendshipStatus};
+return {lastCompanionship, friendshipOpinion, settleFriendship, friendshipStatus};
 })();
-const m10 = (() => {
+const m8 = (() => {
 const {DAY} = m3;
-const {friendshipOpinion, friendshipStatus} = m11;
+const {friendshipOpinion, friendshipStatus, lastCompanionship} = m9;
 
 // The underlying axes have different update rates. Low trust and indifference can coexist with affection.
 const axes = {
@@ -1037,10 +885,15 @@ function relationshipView(world, self, peer, { local, sameClass, attachment, evi
   const attitudes = visible ? Object.entries(axes).map(([key, axis]) => ({ axis:key, name:axis.name, text:axis.words[bands[key]] })) : [];
   const identities = [];
   if (sameClass) identities.push('同班同学');
-  const friendship=world.rules.relationshipPlay&&friendshipStatus(self,peer.id,now);
-  if(friendship)identities.push({distant:'曾经互认朋友，近来疏远',close:'亲密朋友',friend:'双方认可的朋友'}[friendship]);
+  const former = !relationship && outgoing?.ended;
+  if (former) identities.push('前恋人');
+  const priorFriendship = world.rules.balance && former && (lastCompanionship(outgoing) ?? -Infinity) <= former.at;
+  const friendship=world.rules.relationshipPlay&&friendshipStatus(self,peer.id,now,world.rules.balance);
+  if (friendship) {
+    identities.push(priorFriendship ? '曾确认友情' :
+      {distant:'曾经互认朋友，近来疏远',close:'亲密朋友',friend:'双方认可的朋友'}[friendship]);
+  }
   if (relationship) identities.push(relationship.status === 'committed' ? '恋人 · 已确认承诺' : '恋人 · 已确认交往');
-  else if (outgoing?.ended) identities.push('前恋人');
   const exchanged=world.rules.relationshipPlay&&!self.partner&&!peer.partner&&outgoing?.courtship?.until>=now&&
     incoming?.courtship?.event===outgoing.courtship.event;
   if(exchanged)identities.push('已确认彼此的心意');
@@ -1059,7 +912,7 @@ function relationshipView(world, self, peer, { local, sameClass, attachment, evi
   const milestones=summary?[...new Map([...Object.values(summary.first),...Object.values(summary.latest)].map(row=>
     [[row.at,row.event,row.kind,row.type,row.stage].join('/'),row])).values()].sort((a,b)=>a.at-b.at):[];
   return { identities, attitudes, changes:changes.slice(-6), distance, significant:significant.slice(-10), evidence:evidence.slice(-60),
-    milestones, friendshipView:world.rules.relationshipPlay?friendshipOpinion(peer,self.id,now):null,
+    milestones, friendshipView:world.rules.relationshipPlay&&!priorFriendship?friendshipOpinion(peer,self.id,now):null,
     recordTotal:summary?{sessions:summary.sessions,minutes:summary.minutes}:null,
     recordedGroupMinutes:company.reduce((sum,row)=>sum+row.minutes,0), recordedGroups:company.length,
     lastContact:evidence.findLast(row=>['social','contact','phone','groupTogether'].includes(row.kind))?.at,
@@ -1072,9 +925,9 @@ return {relationshipBands, relationshipSettlement, relationshipExperienceChange,
 })();
 const m7 = (() => {
 const {DAY} = m3;
-const {clamp} = m8;
-const {capture} = m9;
-const {relationshipExperienceChange, relationshipSettlement} = m10;
+const {clamp} = m6;
+const {capture} = m5;
+const {relationshipExperienceChange, relationshipSettlement} = m8;
 
 const affectRules = { affect: true, affectFeedback: true, appointments: true, repairMemory: true };
 const significant = new Set(['care', 'help', 'share', 'studyPair', 'hangout', 'repair', 'confess', 'commit',
@@ -1283,7 +1136,220 @@ function relationTransition(world, a, b, type, response, event) {
 
 return {affectRules, respondToCompany, learnBreach, emotionalLog, importance, emotionAt, experience, maintainAffect, ownRelationshipIntent, canConfirmDating, relationTransition};
 })();
+const m4 = (() => {
+const {academicDay, DAY} = m3;
+const {capture} = m5;
+const {record} = m6;
+const {experience} = m7;
+
+const campusRoles = {
+  relayPractice:['接力试跑','field','sport',30,0,.8],
+  sportsSetup:['布置跑道和器材','field','chore',24,0,.5],
+  relayRace:['参加接力计时','field','sport',24,0,.75],
+  sportsWatch:['为接力队加油','field','rest',22,0,.47],
+  sportsClean:['收拾运动器材','field','chore',20,0,.44],
+  exhibitPlan:['商量班级展览主题','hall','chore',22,0,.56],
+  exhibitBuild:['制作班级展板','hall','chore',35,0,.76],
+  exhibitStock:['采购展板材料','shop','chore',20,180,.61],
+  performance:['观看社团演出','club','leisure',28,0,.7],
+  exhibitHost:['轮流值班介绍展览','hall','chore',32,0,.51],
+  exhibitVisit:['参观其他班级的展览','hall','leisure',24,0,.7],
+  exhibitClean:['撤下展板和归还器材','hall','chore',22,0,.42],
+  tripTour:['参观郊外自然观察区','park','leisure',38,0,.61],
+  tripLunch:['在校外吃便当','shop','meal',24,320,.49],
+  tripGift:['在书店买纪念品','bookshop','chore',20,510,.55],
+  tripBreak:['在集合点休息','gate','rest',24,0,.5],
+  blossoms:['到公园赏樱','park','leisure',30,0,.62],
+  fireworks:['在公园观看烟花','park','leisure',25,0,.68],
+  summerFair:['逛夏日祭摊位','street','leisure',24,240,.65],
+  winterFair:['参观冬季街市','street','leisure',25,0,.6],
+  newYearVisit:['参加新年参拜','park','leisure',28,0,.55],
+  whiteDay:['选购回礼','shop','chore',20,510,.56],
+  holidayClub:['参加假期社团练习',null,'club',40,0,.7],
+  welcome:['参观教学楼并了解设施','entrance','leisure',18,0,.55],
+  ceremony:['参加毕业典礼','hall','rest',45,0,.68],
+  farewell:['在校门和同学告别','gate','leisure',23,0,.48],
+  handover:['归还社团用品并办理交接',null,'chore',25,0,.52]
+};
+
+const entries = {
+  prepareSports:[[970,1080,'relayPractice','sportsSetup']],
+  sports:[[642,830,'relayRace','sportsWatch'],[840,930,'sportsClean']],
+  prepareFestival:[[968,1080,'exhibitPlan','exhibitBuild','exhibitStock']],
+  festival:[[635,890,'exhibitHost','exhibitVisit','performance'],[890,965,'exhibitClean']],
+  trip:[[634,865,'tripTour','tripLunch','tripGift'],[870,960,'tripBreak']],
+  graduation:[[525,620,'ceremony'],[625,755,'farewell','handover']]
+};
+const outdoor = {
+  '04-12':[640,1050,'blossoms'],
+  '07-25':[970,1150,'summerFair'],
+  '08-08':[1100,1190,'fireworks'],
+  '12-25':[890,1120,'winterFair'],
+  '01-01':[570,970,'newYearVisit'],
+  '03-14':[590,1080,'whiteDay']
+};
+
+function agendaFor(person, day) {
+  const enrolled=person.enrollment?.status==='student';
+  const graduating=person.enrollment?.graduatedAt!==undefined &&
+    Math.floor(person.enrollment.graduatedAt/DAY)===day.day;
+  const school = day.school && enrolled && (day.event!=='trip'||person.grade===2) ||
+    day.event==='graduation'&&(enrolled||graduating);
+  const rows=school ? [...(entries[day.event]??[])] : [];
+  if(enrolled && day.day<7)rows.push([735,1070,'welcome']);
+  if(enrolled && !day.term && person.club && day.weekday===3)rows.push([870,1000,'holidayClub']);
+  const publicRow=outdoor[day.date.slice(5)];
+  if(publicRow) rows.push(publicRow);
+  return rows;
+}
+
+function campusProgram(world, person, now=world.now) {
+  if(!world.rules.campusLife)return [];
+  const day=academicDay(now);
+  return agendaFor(person,day).flatMap(([from,to,...roles])=>roles.flatMap(role=>{
+    if((role==='ceremony'||role==='handover')&&person.grade!==3)return [];
+    const [label,site,body,minutes,cost,appeal]=campusRoles[role];
+    const place=site??person.club;
+    if(!world.places[place])return [];
+    const family=['relayPractice','sportsSetup','relayRace','sportsWatch','sportsClean'].includes(role)?'sports':
+      role.startsWith('exhibit')||role==='performance'?'festival':role.startsWith('trip')?'trip':role;
+    const project=family==='festival'||family==='sports'?day.year+'/'+family+'/'+person.room:null;
+    const key=day.day+'/'+role;
+    return [{key,role,label,place,body,minutes,cost,appeal,project,from:day.day*DAY+from,to:day.day*DAY+to}];
+  }));
+}
+
+function programUnavailable(world, person, program) {
+  if(person.life?.program?.[program.key])return '这项活动今天已完成';
+  if(world.weather==='大雨'&&['relayRace','relayPractice','fireworks','blossoms'].includes(program.role))return '大雨暂停这项活动';
+  if(program.body==='sport'&&(person.state.fatigue>81||person.state.health<56))return '需要休息后再参加';
+  if(Object.values(world.people).filter(p=>p.mode?.program?.role===program.role&&p.position===program.place).length >=
+    Math.min(10,world.places[program.place].cap))return '当前分工已满';
+  return null;
+}
+
+function shareExperience(world,person,program,mode,now) {
+  const partners=world.occupancy[person.position].map(id=>world.people[id-1]).filter(peer=>
+    peer!==person&&peer.mode?.program?.role===program.role&&now-Math.max(mode.start,peer.mode.start)>=10).slice(0,2);
+  for(const peer of partners){
+    const pair=[person.id,peer.id].sort((a,b)=>a-b).join('-');
+    const key=program.key+'/'+pair;
+    const done=(world.school.programShared??={});
+    if(done[key])continue;
+    done[key]=true;
+    const event='P'+key;
+    for(const [self,other] of [[person,peer],[peer,person]]){
+      experience(world,self,other.id,'hangout',event);
+      record(self,now,{kind:'programTogether',type:program.role,event,other:other.id,name:other.name,
+        place:program.place,minutes:now-Math.max(mode.start,peer.mode.start)});
+    }
+  }
+}
+
+function finishProgram(world,person,mode) {
+  const program=mode.program;
+  if(!program||world.now-mode.start<10)return;
+  const {role,project,key}=program;
+  const elapsed=world.now-mode.start;
+  let result;
+  if(project){
+    const projects=world.school.projects??={};
+    const team=projects[project]??={work:0,materials:0,entries:0};
+    if(['relayPractice','sportsSetup','exhibitPlan','exhibitBuild'].includes(role)){
+      team.work+=elapsed;
+      result=team.work;
+    } else if(role==='exhibitStock'){team.materials++;result=team.materials;}
+    else if(role==='relayRace'){
+      const condition=(person.state.fatigue+person.state.sleep)/200;
+      const time=+(41-person.abilities.athletic*12-Math.min(6,team.work/90)+condition*7).toFixed(1);
+      const best=team.best;
+      team.best=Math.min(team.best??time,time);
+      result=time;
+      team.entries++;
+      if(best===undefined||time<best)team.bestRunner=person.id;
+    } else if(role==='exhibitHost'){
+      team.entries++;
+      result=team.work>=90&&team.materials>0?'完整展示':'简易展示';
+    }
+  }
+  if(role==='tripGift'||role==='whiteDay'){
+    person.inventory.gift=(person.inventory.gift??0)+1;
+    world.school.items.created.gift=(world.school.items.created.gift??0)+1;
+  }
+  if(role==='handover'){
+    const club=world.school.clubs[person.club];
+    if(club){
+      const successor=world.people[(club.leader??0)-1];
+      const archive=club.handovers??=[];
+      archive.push({at:world.now,from:person.id,to:successor?.enrollment.status==='student'?successor.id:null});
+      result=successor?.enrollment.status==='student'?'已向在校负责人办理交接':'已归还社团用品';
+    }
+  }
+  const rows=person.life.program??={};
+  rows[key]={at:world.now,role,place:program.place,minutes:elapsed,result};
+  shareExperience(world,person,program,mode,world.now);
+  record(person,world.now,{kind:'campusProgram',type:role,place:program.place,minutes:elapsed,result});
+}
+
+function campusDaily(world,person,day) {
+  if(!world.rules.campusLife||person.enrollment.status!=='student')return;
+  const names={'07-22':'暑假','12-24':'寒假','03-21':'春假'};
+  const holiday=names[day.date.slice(5)];
+  if(!holiday)return;
+  const homework=person.academic.homework??={};
+  for(const subject of ['math','language']){
+    const task=homework[subject]??={left:0};
+    task.left=Math.max(task.left,60);
+    task.due=world.now+(holiday==='暑假'?41:14)*DAY;
+    task.assigned=world.now;
+  }
+  capture(person,world.now,{kind:'notice',reason:holiday+'的国语和数学作业已列入学业安排。'});
+}
+
+return {campusRoles, campusProgram, programUnavailable, finishProgram, campusDaily};
+})();
 const m12 = (() => {
+function earlier(a, b) {
+  return a.at - b.at || a.priority - b.priority || a.seq - b.seq;
+}
+
+function enqueue(queue, event) {
+  let i = queue.length;
+  queue.push(event);
+  while (i > 0) {
+    const parent = (i - 1) >> 1;
+    if (earlier(queue[parent], event) <= 0) break;
+    queue[i] = queue[parent];
+    i = parent;
+  }
+  queue[i] = event;
+}
+
+function dequeue(queue) {
+  const first = queue[0];
+  const last = queue.pop();
+  if (!queue.length) return first;
+  let i = 0;
+  while (i * 2 + 1 < queue.length) {
+    const left = i * 2 + 1;
+    const right = left + 1;
+    const child = right < queue.length && earlier(queue[right], queue[left]) < 0 ? right : left;
+    if (earlier(queue[child], last) >= 0) break;
+    queue[i] = queue[child];
+    i = child;
+  }
+  queue[i] = last;
+  return first;
+}
+
+function random(world) {
+  world.rng = (Math.imul(world.rng, 1664525) + 1013904223) >>> 0;
+  return world.rng / 4294967296;
+}
+
+return {enqueue, dequeue, random};
+})();
+const m13 = (() => {
 const {DAY} = m3;
 
 const memo = new WeakMap();
@@ -1292,11 +1358,19 @@ function invalidateRoutes(places) {
   memo.delete(places);
 }
 
-function routes(places, origin, weather) {
+function paidEdge(from, to) {
+  return from === 'station' && to === 'gate' || from === 'gate' && to === 'station';
+}
+
+function routeFare(path) {
+  return path.edges.some(({from,to})=>paidEdge(from,to)) ? 170 : 0;
+}
+
+function routes(places, origin, weather, walk = false) {
   if (!memo.has(places)) memo.set(places, new Map());
   const cache = memo.get(places);
   const wet = ['雨', '大雨'].includes(weather);
-  const key = origin + ':' + wet;
+  const key = origin + ':' + wet + ':' + walk;
   if (cache.has(key)) return cache.get(key);
   const seen = new Set();
   const distances = { [origin]: { minutes: 0, edges: [] } };
@@ -1307,6 +1381,7 @@ function routes(places, origin, weather) {
     if (seen.has(from)) continue;
     seen.add(from);
     for (const [to, cost] of Object.entries(places[from].edges)) {
+      if (walk && paidEdge(from,to)) continue;
       const minutes = cost + (wet && [from, to].some(id => places[id].environment === '室外') ? 2 : 0);
       const total = distances[from].minutes + minutes;
       if (total >= (distances[to]?.minutes ?? Infinity)) continue;
@@ -1331,14 +1406,15 @@ function freeSpace(world, place, entering) {
     (reserved.includes(entering) ? 1 : 0);
 }
 
-return {invalidateRoutes, routes, access, freeSpace};
+return {invalidateRoutes, routeFare, routes, access, freeSpace};
 })();
-const m5 = (() => {
-const {agenda, DAY} = m3;
-const {enqueue} = m6;
+const m11 = (() => {
+const {agenda, calendar, DAY} = m3;
+const {enqueue} = m12;
 const {emotionalLog, experience, importance} = m7;
-const {access, routes} = m12;
-const {capture} = m9;
+const {access, routeFare, routes} = m13;
+const {projected, requiresRecovery} = m6;
+const {capture} = m5;
 
 function personalAppointments(world, person) {
   return (person.appointments ?? (person.appointment ? [person.appointment] : []))
@@ -1346,14 +1422,27 @@ function personalAppointments(world, person) {
 }
 
 function planReason(person, slot, world) {
-  if (person.household && slot.place !== person.home && slot.end % DAY > person.household.curfew) return '家庭归家时限';
+  const balance = world?.rules.balance;
+  const travel = (from, to) => routes(world.places, from, '晴')[to]?.minutes ?? Infinity;
+  const latestHome = Math.floor(slot.start / DAY) * DAY + (person.household?.curfew ?? DAY);
+  if (person.household && slot.place !== person.home &&
+      (balance ? slot.end + travel(slot.place, person.home) > latestHome :
+        slot.end % DAY > person.household.curfew)) return '家庭归家时限';
   if (world && personalAppointments(world, person).some(other => {
     if (other.id === slot.id || other.id === slot.replaces) return false;
     const [first, second] = other.start < slot.start ? [other, slot] : [slot, other];
-    return first.end + routes(world.places, first.place, '晴')[second.place].minutes + 5 > second.start;
+    return first.end + travel(first.place, second.place) + 5 > second.start;
   })) return '与另一项预约或通行时间冲突';
-  const clash = agenda(person, slot.start).find(row => row.kind !== 'habit' &&
-    row.start < slot.end && row.end > slot.start);
+  const day = Math.floor(slot.start / DAY) * DAY;
+  const commitments = balance ? [day - DAY, day, day + DAY].flatMap(at => agenda(person, at)) :
+    agenda(person, slot.start);
+  const clash = commitments.find(row => {
+    if (row.kind === 'habit') return false;
+    if (!balance) return row.start < slot.end && row.end > slot.start;
+    if (row.kind !== 'obligation' && !['club','chore'].includes(row.type)) return false;
+    if (row.end <= slot.start) return row.end + travel(row.place, slot.place) > slot.start;
+    return slot.end + travel(slot.place, row.place) > row.start;
+  });
   if (clash) return clash.kind === 'obligation' ? '课程' : clash.type === 'chore' ? '家务' : '已有活动';
   if (person.state.health < 52 || person.state.sleep > 87) return '身体需要休息';
   if (slot.place === 'library' && person.state.workload < 13 && person.traits.boundaries > 0.73) return '没有共同学习需要';
@@ -1362,7 +1451,8 @@ function planReason(person, slot, world) {
 
 function log(world, slot, stage, extra = {}) {
   const row = { kind: 'appointment', a: slot.a, b: slot.b, appointment: slot.id,
-    stage, start: slot.start, end: slot.end, place: slot.place, ...extra };
+    stage, start: slot.start, end: slot.end, place: slot.place,
+    ...(world.rules.livingBalance?{purpose:slot.purpose}:{}), ...extra };
   emotionalLog(world, row);
   if (slot.b === world.player?.id && row.known?.includes(slot.b)) capture(world.people[slot.b - 1], world.now, row);
 }
@@ -1379,9 +1469,15 @@ function register(world, slot) {
 }
 
 const meetingPlaces = { studyPair: ['library'], hangout: ['park','street','hall','bookshop','cafe'],
-  lunch: ['canteen','canteen1','shop','cafe'], dateWalk:['park'], dateCafe:['cafe'] };
+  lunch: ['canteen','canteen1','shop','cafe'], dateWalk:['park'], dateCafe:['cafe'],
+  readTogether:['library','bookshop'], dateBooks:['bookshop'], shopTogether:['shop','market'], walkHome:['gate','road','station'] };
 
-function datePurpose(purpose) { return purpose==='dateWalk'||purpose==='dateCafe'; }
+function datePurpose(purpose) { return ['dateWalk','dateCafe','dateBooks'].includes(purpose); }
+
+function meetingEnabled(world,purpose) {
+  return (!datePurpose(purpose)||world.rules.relationshipPlay)&&
+    (!['dateBooks','readTogether','shopTogether','walkHome'].includes(purpose)||world.rules.campusLife);
+}
 
 function dateEligible(a,b,now) {
   if(a.partner||b.partner)return a.partner?.id===b.id&&b.partner?.id===a.id;
@@ -1391,7 +1487,7 @@ function dateEligible(a,b,now) {
 
 function meetingReason(world, person, slot) {
   const place = world.places[slot.place];
-  if (!place || !meetingPlaces[slot.purpose]?.includes(slot.place) ||
+  if (!place || !meetingEnabled(world,slot.purpose) || !meetingPlaces[slot.purpose]?.includes(slot.place) ||
       slot.place === 'bookshop' && !world.dailyLife) return '该场所不能用于这项活动';
   const date=datePurpose(slot.purpose);
   if(date) {
@@ -1400,12 +1496,68 @@ function meetingReason(world, person, slot) {
   }
   if (access(place, person, slot.start, slot.end)) return '该时段场地未开放或无法进入';
   const origin = person.position ?? person.home;
-  const route = routes(world.places, origin, world.weather)[slot.place];
+  const walk = world.rules.livingBalance && person.savings < 500;
+  const route = routes(world.places, origin, world.weather,walk)[slot.place];
   if (!route) return '无法抵达该场地';
   if (route.minutes + 5 > slot.start - world.now) return '没有足够的通行时间';
-  const fare = route.edges.some(edge => [edge.from, edge.to].includes('station') && [edge.from, edge.to].includes('gate')) ? 170 : 0;
+  const fare = routeFare(route);
   if (person.savings < fare + (slot.purpose === 'dateCafe'?580:slot.purpose === 'lunch' ? slot.place === 'cafe' ? 580 : 220 : 0)) return '预算不足';
   return planReason(person, slot, world);
+}
+
+function dateInvitation(world, person, observations) {
+  const peer=person.partner?.id;
+  if (!world.rules.livingBalance || !world.rules.relationshipPlay || !peer || person.id===world.player?.id ||
+    !observations.some(row=>row.id===peer) || requiresRecovery(person.state) ||
+    personalAppointments(world,person).some(slot=>[slot.a,slot.b].includes(peer)&&datePurpose(slot.purpose))) return null;
+  const link=person.relations[peer];
+  if (!link || (link.nextDateAsk??0)>world.now || (link.experience?.hurt??0)>12) return null;
+  const daysSince=(world.now-Math.max(person.partner.since,link.lastDate??0))/DAY;
+  const score=Math.min(34,daysSince*(1+person.traits.sociability))+
+    Math.max(0,link.experience?.feeling??0)*.7+Math.max(person.interests.sport,person.interests.reading)*16;
+  if(daysSince<2 || score<27) return null;
+  return {id:peer,type:'datePlan',score};
+}
+
+function dateOptions(world, person, peer) {
+  const {now}=world;
+  const today=Math.floor(now/DAY);
+  const weekend=Array.from({length:7},(_,i)=>today+i+1).find(day=>!calendar(day*DAY).school);
+  const wealthy=person.savings>=1100&&world.places.cafe;
+  const cafeFirst=wealthy&&(person.interests.reading>person.interests.sport+.1||['雨','大雨'].includes(world.weather));
+  const locations=cafeFirst?['cafe','park']:wealthy?['park','cafe']:['park'];
+  if(world.rules.campusLife&&world.dailyLife&&person.interests.reading>=.64)locations.unshift('bookshop');
+  const starts=[Math.ceil((now+65)/15)*15,(today+1)*DAY+980,weekend*DAY+890,weekend*DAY+950];
+  return [...new Set(starts)].flatMap(start=>locations.map(place=>({a:person.id,b:peer.id,place,start,end:start+25,
+    purpose:({park:'dateWalk',cafe:'dateCafe',bookshop:'dateBooks'})[place]}))).filter(slot=>!meetingReason(world,person,slot));
+}
+
+function offerDate(world, person, peer) {
+  const link=person.relations[peer.id];
+  const slots=dateOptions(world,person,peer);
+  if (!slots.length) {
+    link.nextDateAsk=world.now+DAY;
+    return null;
+  }
+  link.nextDateAsk=world.now+(2+Math.round(person.traits.boundaries*3))*DAY;
+  const offered={...slots[0],id:++world.appointmentSerial};
+  if(peer.id===world.player?.id) {
+    log(world,offered,'offer',{known:[person.id,peer.id],purpose:offered.purpose});
+    return offered;
+  }
+  const body=projected(peer,world.now);
+  const own=peer.relations[person.id];
+  const willingness=(own?.trust??0)*.31+(own?.experience?.feeling??0)*.60+peer.traits.sociability*20+
+    peer.romanceInterest*9-peer.traits.boundaries*14-body.socialFatigue*.2-(own?.experience?.hurt??0)*.7;
+  log(world,offered,'offer',{known:[person.id,peer.id],purpose:offered.purpose});
+  const selected=willingness>=11&&!requiresRecovery(body) && slots.find(slot=>!meetingReason(world,peer,slot));
+  if(!selected) {
+    log(world,offered,'declined',{actor:peer.id,known:[person.id,peer.id],purpose:offered.purpose,
+      explanation:requiresRecovery(body)?'身体需要休息':willingness<11?'对方这次没有意愿':'双方无法留出时间'});
+    return null;
+  }
+  if(selected!==slots[0])log(world,offered,'rescheduled',{actor:peer.id,next:selected.start,known:[person.id,peer.id],purpose:offered.purpose});
+  return confirmMeeting(world,selected);
 }
 
 function confirmMeeting(world, slot) {
@@ -1417,9 +1569,9 @@ function confirmMeeting(world, slot) {
   return register(world, { ...slot, id: ++world.appointmentSerial, status: 'agreed', created: world.now, arrived: {} });
 }
 
-function remoteCancelAppointment(world, slot, id) {
+function remoteCancelAppointment(world, slot, id, explanation) {
   if (!slot || !['pending','agreed'].includes(slot.status) || ![slot.a,slot.b].includes(id)) return false;
-  log(world, slot, 'cancelled', { actor: id, known: [slot.a,slot.b] });
+  log(world, slot, 'cancelled', { actor: id, known: [slot.a,slot.b], ...(explanation?{explanation}:{}) });
   release(world, slot);
   return true;
 }
@@ -1464,6 +1616,7 @@ function appointmentCandidate(world, person) {
   const anticipation = Math.min(12, Math.max(0, (world.now - slot.start + 55) * 0.28));
   const terms = { '已共同约定': 49 + person.values.reliability * 34 + anticipation,
     '本人重视此次陪伴': world.rules.affectFeedback ? importance(person, peer, world.now) * 0.22 : 0,
+    '为赴约留出通行':world.rules.campusLife&&!requiresRecovery(person.state)?18:0,
     '身体和学业负担': -Math.max(0, person.state.hunger - 45) * 0.7 - Math.max(0, person.state.sleep - 53) * 0.8 -
       Math.max(0, 70 - person.state.health) * 0.9 };
   return { ...slot, peer, terms };
@@ -1514,7 +1667,8 @@ function expireAppointment(world, slot) {
     const actualReasons = Object.fromEntries(people.filter(person => slot.arrived[person.id] === undefined)
       .map(person => [person.id, planReason(person, slot, world) ?? person.mode?.type ?? '未到场']));
     log(world, slot, 'missed', { arrived: slot.arrived, actualReasons,
-      known: arrived.map(person => person.id) });
+      ...(world.rules.campusLife?{explanation:'约定时间已过，双方未能开始活动'}:{}),
+      known: world.rules.campusLife?[slot.a,slot.b]:arrived.map(person => person.id) });
   }
   release(world, slot);
 }
@@ -1541,11 +1695,249 @@ function discussAppointment(world, a, b, outcome) {
   }
 }
 
-return {personalAppointments, planReason, meetingPlaces, datePurpose, dateEligible, meetingReason, confirmMeeting, remoteCancelAppointment, proposeAppointment, appointmentCandidate, registerArrival, completeAppointment, cancelAppointment, expireAppointment, discussAppointment};
+return {personalAppointments, planReason, meetingPlaces, datePurpose, meetingEnabled, dateEligible, meetingReason, dateInvitation, offerDate, confirmMeeting, remoteCancelAppointment, proposeAppointment, appointmentCandidate, registerArrival, completeAppointment, cancelAppointment, expireAppointment, discussAppointment};
 })();
-const m13 = (() => {
+const m10 = (() => {
+const {meetingReason, personalAppointments} = m11;
+const {DAY} = m3;
+const {projected, requiresRecovery, record} = m6;
+
+const purposes={study:{meeting:'studyPair',places:['library']},chat:{meeting:'hangout',places:['park','street','hall']},
+  outing:{meeting:'hangout',places:['park']}};
+
+const groupPlanMenu=purposes;
+
+function proposeGroupPlan(world, host, options) {
+  if(!world.rules.campusLife)return '当前存档未启用校园活动。';
+  const {purpose,place,start,duration,ids,replaces}=options;
+  if(!purposes[purpose]?.places.includes(place)||!world.places[place]||!Number.isSafeInteger(start)||
+    start<world.now+45||start>world.now+14*DAY||!Number.isSafeInteger(duration)||duration<20||duration>60||
+    !Array.isArray(ids)||ids.length<2||ids.length>4||new Set(ids).size!==ids.length||
+    ids.some(id=>!Number.isSafeInteger(id)||id===host.id||!world.player.phone?.contacts[id]))
+    return '请选择已交换联系方式的两至四人，以及开放时段、地点和合法时长。';
+  const plans=world.groupPlans??={};
+  const old=plans[replaces];
+  if(replaces&&(!old||old.host!==host.id||old.status!=='planned'))return '原聚会已经无法修改。';
+  const end=start+duration;
+  const candidate={a:host.id,b:ids[0],purpose:purposes[purpose].meeting,place,start,end};
+  if(ids.length+1>world.places[place].cap)return '地点容纳不下所选人数。';
+  const own=meetingReason(world,host,candidate);
+  if(own)return own;
+  function clashes(id){
+    return Object.values(plans).some(row=>row.id!==replaces&&row.status==='planned'&&
+      (row.host===id||row.responses[id]==='accept')&&Math.abs(row.start-start)<Math.max(duration,row.end-row.start)+35);
+  }
+  if(clashes(host.id))return '与已有多人约定的时间太接近。';
+  const responses={};
+  for(const id of ids){
+    const peer=world.people[id-1];
+    const reason=meetingReason(world,peer,{...candidate,b:id});
+    const body=projected(peer,world.now),link=peer.relations[host.id];
+    const interest=purpose==='study'?peer.interests.reading:purpose==='outing'?peer.interests.sport:peer.traits.sociability;
+    const willingness=15+interest*18+(link?.trust??0)*.28-peer.traits.boundaries*18-body.socialFatigue*.23;
+    responses[id]=reason||clashes(id)?'busy':requiresRecovery(body)||willingness<13?'decline':'accept';
+  }
+  if(old)old.status='cancelled';
+  const id=(world.groupPlanSerial??0)+1;
+  world.groupPlanSerial=id;
+  plans[id]={id,host:host.id,purpose,place,start,end,duration,responses,status:'planned'};
+  record(host,world.now,{kind:'notice',reason:'多人安排已登记。可以在日程中查看每个人的答复。'});
+  return true;
+}
+
+function groupPlanFor(world,person) {
+  if(!world.rules.campusLife||person.id===world.player?.id||requiresRecovery(person.state))return;
+  return Object.values(world.groupPlans??{}).find(row=>row.status==='planned'&&row.responses[person.id]==='accept'&&
+    row.start-world.now<=40&&row.end-world.now>=14&&
+    !personalAppointments(world,person).some(slot=>slot.start<row.end&&slot.end>world.now));
+}
+
+function cancelGroupPlan(world,person,id){
+  const row=world.groupPlans?.[id];
+  if(!row||row.host!==person.id||row.status!=='planned')return '这项多人活动已无法取消。';
+  row.status='cancelled';
+  return true;
+}
+
+function sweepGroupPlans(world){
+  if(!world.groupPlans)return;
+  for(const row of Object.values(world.groupPlans)){
+    if(row.status==='planned'&&world.now>=row.end)row.status='missed';
+    if(world.now-row.end>30*DAY)delete world.groupPlans[row.id];
+  }
+}
+
+return {groupPlanMenu, proposeGroupPlan, groupPlanFor, cancelGroupPlan, sweepGroupPlans};
+})();
+const m14 = (() => {
+const {DAY} = m3;
+
+const limits = { beliefs: 72, evidence: 4, topics: 32 };
+const lifetimes = { presence: 3, activity: 12, together: 18, invitation: 5, schedule: 7, attitude: 24,
+  interest: 95, habit: 45, reliability: 45, boundary: 60, friendship: 45, membership: 38,
+  dispute: 25, promise: 90, relationship: 60, feeling: 21, profile: 30, course: 5, contact: 1095 };
+const informationTypes = Object.freeze(Object.keys(lifetimes));
+
+function mind(person) {
+  return person.mind ??= { beliefs: {}, commitments: {}, told: {}, personalGroups: {}, questions: {} };
+}
+
+// Confidence attaches to interpretations of a slot, not to the person who holds them.
+// A passed message keeps the original root even when the immediate speaker changes.
+function claimKey(claim) {
+  return JSON.stringify([claim.type, claim.subject, claim.object ?? null, claim.scope ?? null]);
+}
+
+function score(alternative) {
+  return 1 - alternative.evidence.reduce((remaining, row) => remaining * (1 - row.weight), 1);
+}
+
+function assessment(belief) {
+  if (!belief) return null;
+  const options = belief.options.map(row => ({ value: row.value, confidence: +score(row).toFixed(3),
+    confirmed: row.evidence.some(e => ['experienced', 'confirmed'].includes(e.method) && e.weight >= 0.80) }))
+    .sort((a, b) => b.confidence - a.confidence);
+  const best = options[0];
+  const doubted = !best || best.confidence < 0.44 || best.confidence - (options[1]?.confidence ?? 0) < 0.14;
+  return { status: doubted ? 'uncertain' : best.confirmed ? 'confirmed' : 'accepted', value: doubted ? null : best.value,
+    confidence: best?.confidence ?? 0, conflict: options.length > 1, options };
+}
+
+function known(person, key, now) {
+  const belief = person.mind?.beliefs[key];
+  return belief && belief.until >= now ? assessment(belief) : null;
+}
+
+function sourceWeight(person, method, actor, depth, completeness) {
+  const trust = (person.relations[actor]?.trust ?? 0) / 100;
+  const weights = { experienced: 0.94, observed: 0.76, inferred: 0.43, overheard: 0.42,
+    told: (0.49 + trust * 0.36) * 0.87 ** Math.max(0, depth - 1), confirmed: 0.89 };
+  return +(weights[method] * completeness).toFixed(3);
+}
+
+function receiveEvidence(person, signal, at, { correction = true } = {}) {
+  const { claim, source, method, importance = 1, completeness = 1 } = signal;
+  if (!Object.hasOwn(lifetimes, claim.type) || source.at > at || source.occurred > source.at ||
+      (claim.expires !== undefined && claim.expires < at)) return null;
+  const state = mind(person);
+  const key = claimKey(claim);
+  const previous = state.beliefs[key];
+  const before = known(person, key, at);
+  const direct = method === 'confirmed' || method === 'experienced';
+  if (previous && !correction && before?.value !== null && before?.value !== undefined && before.value !== claim.value) return null;
+  const priorRoot = previous?.options.flatMap(row => row.evidence).find(row => row.root === source.root);
+  const weight = sourceWeight(person, method, source.actor, source.depth, completeness);
+  if (!weight || (priorRoot && (!direct || priorRoot.weight >= weight))) return null;
+  const belief = previous?.until >= at ? previous : { key, claim: {
+    type: claim.type, subject: claim.subject, object: claim.object ?? null, scope: claim.scope ?? null
+  }, first: at, importance, options: [] };
+  if (priorRoot) {
+    for (const row of belief.options) row.evidence = row.evidence.filter(item => item.root !== source.root);
+    belief.options = belief.options.filter(row => row.evidence.length);
+  }
+  if (correction && direct) {
+    for (const row of belief.options) {
+      if (row.value === claim.value) continue;
+      for (const item of row.evidence) item.weight = +(item.weight * (item.method === 'experienced' ? 0.61 : 0.32)).toFixed(3);
+    }
+  }
+  const alternative = belief.options.find(row => row.value === claim.value) ?? { value: claim.value, evidence: [] };
+  alternative.evidence.push({ ...source, method, weight, privacy: signal.privacy, completeness, at });
+  alternative.evidence.sort((a, b) => b.weight - a.weight || b.at - a.at);
+  alternative.evidence.splice(limits.evidence);
+  if (!belief.options.includes(alternative)) belief.options.push(alternative);
+  belief.options.sort((a, b) => score(b) - score(a));
+  belief.options.splice(3);
+  belief.last = at;
+  belief.until = claim.expires ?? at + lifetimes[claim.type] * DAY;
+  belief.importance = Math.max(importance, belief.importance);
+  state.beliefs[key] = belief;
+  const after = assessment(belief);
+  if (after.status !== 'uncertain') delete state.questions[key];
+  trimBeliefs(state);
+  return { key, before, after, method, source };
+}
+
+function trimBeliefs(state) {
+  const beliefs = Object.values(state.beliefs);
+  if (beliefs.length <= limits.beliefs) return;
+  beliefs.sort((a, b) => a.importance - b.importance || a.last - b.last);
+  for (const row of beliefs.slice(0, beliefs.length - limits.beliefs)) delete state.beliefs[row.key];
+}
+
+function maintainBeliefs(person, at) {
+  const state = person.mind;
+  if (!state) return;
+  for (const [key, row] of Object.entries(state.beliefs)) if (row.until < at) delete state.beliefs[key];
+  for (const [key, until] of Object.entries(state.told)) if (until < at) delete state.told[key];
+  for (const [key, until] of Object.entries(state.questions)) if (until < at || !state.beliefs[key]) delete state.questions[key];
+  for (const [key, group] of Object.entries(state.personalGroups)) if (at - group.last > 42 * DAY) delete state.personalGroups[key];
+  for (const [key, promise] of Object.entries(state.commitments)) if (promise.until < at) delete state.commitments[key];
+  for (const [key, report] of Object.entries(state.breaches ?? {})) if (report.until < at) delete state.breaches[key];
+}
+
+function sharableBeliefs(person, target, at) {
+  const state = person.mind;
+  if (!state) return [];
+  const rows = [];
+  for (const belief of Object.values(state.beliefs)) {
+    if (belief.until < at || belief.claim.subject === target || belief.claim.type === 'presence') continue;
+    const judgment = assessment(belief);
+    if (judgment.status === 'uncertain') continue;
+    const eligible = belief.options.find(row => row.value === judgment.value).evidence;
+    const item = eligible.find(row => !state.told[row.root + ':' + target] && row.actor !== target &&
+      !row.path?.includes(target) && row.depth < 4);
+    if (!item) continue;
+    rows.push({ belief, judgment, item });
+  }
+  return rows;
+}
+
+function markTold(person, root, target, until) {
+  const told = mind(person).told;
+  told[root + ':' + target] = until;
+  const keys = Object.keys(told);
+  if (keys.length > limits.topics * 4) delete told[keys[0]];
+}
+
+function peerBeliefFactor(person, peer, at) {
+  const result = { interest: 0, attitude: 0, reliability: 0, schedule: 0, evidence: [] };
+  if (!person.mind) return result;
+  const relevant = [];
+  for (const [topic, ownInterest] of Object.entries(person.interests)) {
+    const key = claimKey({ type: 'interest', subject: peer, scope: topic });
+    const judgment = known(person, key, at);
+    if (!judgment || judgment.status === 'uncertain') continue;
+    const belief = person.mind.beliefs[key];
+    const amount = (ownInterest - 0.35) * 12 * (judgment.value === 'uninterested' ? -0.5 : 1);
+    if (amount) relevant.push({ key, value: judgment.value, confidence: judgment.confidence,
+      effect: +(amount * judgment.confidence).toFixed(2),
+      roots: belief.options.find(row => row.value === judgment.value).evidence.map(row => row.root) });
+  }
+  relevant.sort((a, b) => Math.abs(b.effect) - Math.abs(a.effect));
+  if (relevant.length) {
+    result.interest = relevant[0].effect;
+    result.evidence.push(relevant[0]);
+  }
+  for (const type of ['attitude', 'reliability', 'schedule']) {
+    const key = claimKey({ type, subject: peer, object: type === 'attitude' ? person.id : null });
+    const judgment = known(person, key, at);
+    if (!judgment || judgment.status === 'uncertain') continue;
+    const value = judgment.value;
+    const amount = type === 'attitude' ? value === 'dismissive' ? -12 : value === 'friendly' ? 4 : 0 :
+        type === 'reliability' ? value === 'followed' ? 6 : -7 : value === person.position ? 4 : 0;
+    result[type] = +(amount * judgment.confidence).toFixed(2);
+    if (amount) result.evidence.push({ key, value, confidence: judgment.confidence, effect: result[type],
+      roots: person.mind.beliefs[key].options.find(row => row.value === value).evidence.map(row => row.root) });
+  }
+  return result;
+}
+
+return {informationTypes, mind, claimKey, assessment, known, sourceWeight, receiveEvidence, maintainBeliefs, sharableBeliefs, markTold, peerBeliefFactor};
+})();
+const m15 = (() => {
 const {academicDay, DAY} = m3;
-const {clamp, record} = m8;
+const {clamp, record} = m6;
 
 const catalog = {
   food: { title: '便当', price: 360 },
@@ -1623,12 +2015,48 @@ function settlePurchase(world, person, plan) {
     person.life.latestItem = { at: world.now, item: plan.item };
     record(person, world.now, { kind: 'item', type: 'buy', item: plan.item, amount: plan.cost });
   }
-  if (plan.cost) trackExpense(person, plan.item ? catalog[plan.item].title : plan.type === 'meal' ? '食品' : '一般消费', plan.cost);
+  if (plan.cost) trackExpense(person, plan.category ?? (plan.item ? catalog[plan.item].title : plan.type === 'meal' ? '食品' : '一般消费'), plan.cost);
 }
 
 function trackExpense(person, category, cost) {
   if (!person.life) return;
   person.life.spending[category] = (person.life.spending[category] ?? 0) + cost;
+}
+
+function weeklyAllowance(person) {
+  if (person.enrollment?.status !== 'alumni' || !person.household) return person.allowance;
+  // Supplies earmarked for school end at graduation. Family help with personal expenses can continue.
+  return Math.round(person.allowance * person.household.support * 0.5 / 10) * 10;
+}
+
+function householdMealSource(person, place, at) {
+  if (!person.household || ![person.homeRooms?.kitchen ?? person.home, person.homeRooms?.living].includes(place))
+    return null;
+  const sameDay = person.life.pantry?.day === Math.floor(at / DAY);
+  if (!sameDay || person.life.pantry.used < 3) return 'familyPantry';
+  return person.inventory.food ? 'packedFood' : person.inventory.groceries ? 'pantryGroceries' :
+    person.life.pantry.used === 3 ? 'staples' : 'emptyPantry';
+}
+
+function homeMealSource(world, person, place, at) {
+  return world.rules.livingBalance ? householdMealSource(person, place, at) : null;
+}
+
+function settleHomeMeal(world, person, plan) {
+  if (plan.type !== 'meal' || plan.useItem) return;
+  const source = homeMealSource(world, person, plan.place, world.now);
+  if (!source || source === 'emptyPantry') return;
+  const day = Math.floor(world.now / DAY);
+  if (person.life.pantry?.day !== day) person.life.pantry = {day,used:0};
+  person.life.pantry.used++;
+  const item = {packedFood:'food',pantryGroceries:'groceries'}[source];
+  if (item) {
+    person.inventory[item]--;
+    world.school.items.consumed[item] = (world.school.items.consumed[item] ?? 0) + 1;
+  }
+  const supplies = person.life.mealSources ??= {};
+  supplies[source] = (supplies[source] ?? 0) + 1;
+  record(person,world.now,{kind:'resource',type:source,place:plan.place,item});
 }
 
 function consumeSupply(world, person, minutes) {
@@ -1719,9 +2147,9 @@ function householdDay(world, person, day) {
   }
 }
 
-return {catalog, retailAt, remainingStock, settlePlayerStock, shoppingNeed, settlePurchase, trackExpense, consumeSupply, exchangeLifeItem, householdDay};
+return {catalog, retailAt, remainingStock, settlePlayerStock, shoppingNeed, settlePurchase, trackExpense, weeklyAllowance, homeMealSource, settleHomeMeal, consumeSupply, exchangeLifeItem, householdDay};
 })();
-const m17 = (() => {
+const m19 = (() => {
 const profiles = {
   1: {
     name: '高桥澪', appearance: '领口常别着一枚黑色一字夹，说话时习惯先朝对方转过身。',
@@ -1768,8 +2196,8 @@ function profileFor(person) {
 
 return {profiles, profileFor};
 })();
-const m16 = (() => {
-const {profileFor} = m17;
+const m18 = (() => {
+const {profileFor} = m19;
 const {DAY, events, subjects} = m3;
 
 const talkIntents = {
@@ -1823,12 +2251,12 @@ function conversationTopic(world, speaker, listener, intent) {
 
 return {talkIntents, sharedActions, rememberedTogether, conversationTopic};
 })();
-const m15 = (() => {
+const m17 = (() => {
 const {DAY} = m3;
-const {claimKey, markTold, mind, receiveEvidence, sharableBeliefs} = m4;
-const {capture} = m9;
+const {claimKey, markTold, mind, receiveEvidence, sharableBeliefs} = m14;
+const {capture} = m5;
 const {learnBreach, respondToCompany} = m7;
-const {conversationTopic, talkIntents} = m16;
+const {conversationTopic, talkIntents} = m18;
 
 const informationRules = {
   information: true, attention: true, inference: true, relay: true, correction: true, beliefFeedback: true
@@ -2239,14 +2667,15 @@ function informationDay(world, at) {
 
 return {informationRules, initializeInformation, informationRecord, privateKnowledge, chooseUtterance, attentionLevel, conversation, interactionFacts, groupTurnInformation, personalGroupExperience, informationDay};
 })();
-const m14 = (() => {
+const m16 = (() => {
 const {DAY, agenda, calendar} = m3;
-const {enqueue} = m6;
-const {projected, record} = m8;
-const {confirmMeeting, dateEligible, datePurpose, meetingPlaces, meetingReason, remoteCancelAppointment} = m5;
-const {privateKnowledge} = m15;
+const {enqueue} = m12;
+const {projected, record} = m6;
+const {confirmMeeting, dateEligible, datePurpose, meetingEnabled, meetingPlaces, meetingReason, remoteCancelAppointment} = m11;
+const {privateKnowledge} = m17;
+const {claimKey, known} = m14;
 
-const kinds = new Set(['note','check','invite','cancel','accept','decline']);
+const kinds = new Set(['note','check','invite','cancel','accept','decline','birthday']);
 
 function phone(world) {
   return world.player.phone ??= { contacts: {}, messages: [], jobs: {}, serial: 0, read: 0 };
@@ -2290,6 +2719,17 @@ function dailyPhone(world) {
   const state = world.player?.phone;
   if (!state) return;
   const player=world.people[world.player.id-1];
+  if(world.rules.campusLife){
+    const md=calendar(world.now).date.slice(5);
+    const seen=claimKey({type:'profile',subject:player.id,scope:'birthday'});
+    if(player.appearance?.birthday?.slice(5)===md)for(const [id,contact] of Object.entries(state.contacts)){
+      const peer=world.people[id-1];
+      if(known(peer,seen,world.now)?.value!==md||contact.birthdayAt===world.now||
+        (peer.relations[player.id]?.accepted??0)<4)continue;
+      contact.birthdayAt=world.now;
+      job(world,+id,'birthdayIncoming',null,540+peer.id%30);
+    }
+  }
   const eligible=Object.entries(state.contacts).filter(([id, link]) =>
     world.now - (link.lastProactive ?? link.at) >= 4 * DAY &&
     (world.people[id - 1].relations[world.player.id]?.accepted ?? 0) >= 3 &&
@@ -2314,9 +2754,10 @@ function phoneView(world, labels) {
   return { contacts: Object.keys(state?.contacts ?? {}).map(Number).map(id => ({ id, name: labels[id] ?? world.people[id - 1].name,
     unread:messages.filter(row => row.other === id && row.unread).length,
     last:messages.findLast(row=>row.other===id), since:state.contacts[id].at,
+    birthday:world.rules.campusLife&&world.player.known[id]?.birthday===calendar(world.now).date.slice(5),
     date:world.rules.relationshipPlay&&dateEligible(world.people[world.player.id-1],world.people[id-1],world.now) })),
     unread: messages.filter(row => row.unread).length, messages,
-    meetings: Object.entries(meetingPlaces).filter(([purpose])=>!datePurpose(purpose)||world.rules.relationshipPlay).map(([purpose, places]) => ({ purpose,
+    meetings: Object.entries(meetingPlaces).filter(([purpose])=>meetingEnabled(world,purpose)).map(([purpose, places]) => ({ purpose,
       places: places.filter(place => world.places[place] && (place !== 'bookshop' || world.dailyLife))
       .map(place => ({ id: place, name: world.places[place].name })) })) };
 }
@@ -2351,6 +2792,15 @@ function sendPhone(world, command) {
   const recipient = world.people[command.peer - 1];
   const self = world.people[player.id - 1];
   if (!recipient || !state?.contacts[recipient.id]) return '请先当面交换联系方式';
+  if(command.action==='birthday'){
+    const today=calendar(world.now).date;
+    const contact=state.contacts[recipient.id];
+    if(!world.rules.campusLife||world.player.known[recipient.id]?.birthday!==today.slice(5)||contact.sentBirthday===today)
+      return '当前没有可发送的生日祝福。';
+    contact.sentBirthday=today;
+    entry(world,recipient,'birthdaySent');
+    return true;
+  }
   if (command.action === 'cancel') {
     const slot = world.appointments[command.slot];
     if (!slot || ![slot.a,slot.b].includes(recipient.id) || !remoteCancelAppointment(world, slot, self.id)) return '这项预约已不能取消';
@@ -2423,6 +2873,10 @@ function deliverPhone(world, id) {
     return;
   }
   delete state.jobs[id];
+  if(request.kind==='birthdayIncoming'){
+    if(willing>=7)entry(world,peer,'birthdayIncoming',{},true);
+    return;
+  }
   if (request.kind === 'invite') {
     const slot = request.detail;
     if (willing < 9) { entry(world, peer, 'declined', { reason: '她这次不想参加' }, true); return; }
@@ -2473,7 +2927,7 @@ function checkPhoneBetweenActivities(world, person) {
 
 return {exchangeContacts, dailyPhone, phoneView, readPhone, sendPhone, deliverPhone, checkPhoneBetweenActivities};
 })();
-const m19 = (() => {
+const m21 = (() => {
 const exchanges = {
   intro: {
     title: '认路和座位', open: '我叫{self}。刚来这边，你是怎么记教室位置的？',
@@ -2576,13 +3030,13 @@ const exchanges = {
 
 return {exchanges};
 })();
-const m18 = (() => {
-const {exchanges} = m19;
-const {profileFor} = m17;
+const m20 = (() => {
+const {exchanges} = m21;
+const {profileFor} = m19;
 const {calendar, DAY, events} = m3;
-const {record} = m8;
-const {rememberedTogether, sharedActions} = m16;
-const {personalAppointments, proposeAppointment} = m5;
+const {record} = m6;
+const {rememberedTogether, sharedActions} = m18;
+const {personalAppointments, proposeAppointment} = m11;
 
 const continued = ['follow','offer','differ','agree','listen','pass','bye'];
 const replies = { intro: '找到了，我是跟着班牌走的。', study: '我把八成当成付的钱，两成算省的钱。',
@@ -2778,7 +3232,7 @@ function recordGroupExchange(world, activity, speaker, addressed, focus, input) 
 
 return {pairTopicOptions, exchangeLabel, exchangeContext, endStaleExchange, pairExchange, startNpcExchange, groupTopic, groupExchangeOptions, recordGroupIntent, recordGroupMembership, recordGroupExchange};
 })();
-const m21 = (() => {
+const m23 = (() => {
 const activityNames = {
   manga: '阅读漫画', novel: '阅读小说', reference: '查阅参考书', music: '听音乐', animation: '观看动画',
   game: '玩游戏', phone: '使用手机', browseBooks: '浏览书架', teaBreak: '在咖啡店休息',
@@ -2806,11 +3260,11 @@ const clubPrograms = {
 
 return {activityNames, clubPrograms};
 })();
-const m20 = (() => {
-const {activityNames, clubPrograms} = m21;
+const m22 = (() => {
+const {activityNames, clubPrograms} = m23;
 const {academicDay, agenda, calendar, DAY, subjects, dinnerTime} = m3;
-const {access, invalidateRoutes, routes} = m12;
-const {clamp, record} = m8;
+const {access, invalidateRoutes, routes} = m13;
+const {clamp, record} = m6;
 
 function connect(places, a,b,minutes) {
   places[a].edges[b] = minutes;
@@ -2989,6 +3443,7 @@ function decorateLifeChoices(world, person, base, simple) {
   };
   const candidates = [];
   for (const plan of base) {
+    if(plan.program){candidates.push(plan);continue;}
     if (plan.type === 'sleep' || plan.type === 'rest' && plan.place === home.bath && !plan.useItem) continue;
     const variants = variantsFor(world, person, plan.type, plan.place, plan.start, plan);
     if (!variants.length || plan.useItem && plan.type !== 'meal') { candidates.push(plan); continue; }
@@ -3050,7 +3505,7 @@ function lifestyleLabel(plan) {
 
 return {expandResidence, expandCampus, homeAccess, onSchoolGround, variantsFor, activityQuote, npcVariant, availableDuration, decorateLifeChoices, finishLife, lifestyleLabel};
 })();
-const m23 = (() => {
+const m25 = (() => {
 const piece = (name, slots, color, style, warmth, price, uniform = false) =>
   ({name,slots,color,style,warmth,price,uniform,comfort:style === '居家' ? 8 : 5,
     season:warmth >= 3 ? '秋冬' : warmth <= 1 ? '春夏' : '四季',
@@ -3091,7 +3546,7 @@ const outfitLabels = {school:'制服',sport:'运动',casual:'便服',home:'居�
 
 return {clothing, slots, retailClothes, clothingStates, outfitLabels};
 })();
-const m24 = (() => {
+const m26 = (() => {
 const readings = {
   朝仓结月:'あさくら ゆづき',
   高桥澪:'たかはし みお',佐藤葵:'さとう あおい',藤原琴音:'ふじわら ことね',小林凪:'こばやし なぎ',
@@ -3122,13 +3577,13 @@ const casualStyles = {casualBlue:'蓝色衬衫',casualGreen:'绿色圆领衫',ca
 
 return {readings, coreLooks, hairStyles, hairColors, aesthetics, casualStyles};
 })();
-const m22 = (() => {
-const {clothing, clothingStates, outfitLabels, retailClothes} = m23;
-const {aesthetics, coreLooks, hairColors, hairStyles, readings} = m24;
+const m24 = (() => {
+const {clothing, clothingStates, outfitLabels, retailClothes} = m25;
+const {aesthetics, coreLooks, hairColors, hairStyles, readings} = m26;
 const {academicDay, calendar, DAY} = m3;
-const {clamp, record} = m8;
-const {remainingStock, trackExpense} = m13;
-const {privateKnowledge} = m15;
+const {clamp, record} = m6;
+const {remainingStock, trackExpense} = m15;
+const {privateKnowledge} = m17;
 
 const pick = (rows, key) => rows[(key >>> 0) % rows.length];
 const seasonal = {春:17,夏:29,秋:17,冬:7};
@@ -3376,9 +3831,13 @@ function ambient(world,person) {
 
 function packSchoolKit(world,person) {
   if(!person.wardrobe || !calendar(world.now).school)return;
-  for(const item of Object.values(person.wardrobe.items))if(
-    ['sportsTop','sportsPants','indoor','sneakers','uniformSummer','uniformWinter','slacks','skirt','loafers','socks','bag'].includes(item.template)
-      && garmentState(world,item)==='stored'){
+  for(const item of Object.values(person.wardrobe.items)){
+    if(!['sportsTop','sportsPants','indoor','sneakers','uniformSummer','uniformWinter','slacks','skirt','loafers','socks','bag'].includes(item.template))continue;
+    const condition=garmentState(world,item);
+    // Used PE clothes can still be taken to school. Items currently being washed or dried stay at home.
+    const usedSportsKit=world.rules.campusLife&&condition==='dirty'&&
+      ['sportsTop','sportsPants','sneakers'].includes(item.template);
+    if(condition!=='stored'&&!usedSportsKit)continue;
     item.state='carried';
     item.location='person:'+person.id;
   }
@@ -3625,8 +4084,8 @@ function tradeClothing(world,a,b,intent) {
 
 return {birthdayFor, upgradeIdentity, actualAge, setupWardrobe, wardrobeDay, garmentState, proposeOutfit, whereToChange, garmentFit, transitionShoes, ambient, packSchoolKit, settleBody, clothingRule, wardrobeAction, completeWardrobe, clothingPurchase, npcWardrobe, visibleAppearance, wardrobeView, tradeClothing};
 })();
-const m26 = (() => {
-const {readings} = m24;
+const m28 = (() => {
+const {readings} = m26;
 
 const names = ['高桥澪', '佐藤葵', '藤原琴音', '小林凪', '宫本结衣', '铃木凛', '浅野千夏', '森川美月',
   '白石遥', '长谷川杏', '井上纱奈', '中村灯'];
@@ -3765,7 +4224,7 @@ function campus(people, ecology, schoolLife = false, playable = false) {
 
 return {population, campus};
 })();
-const m27 = (() => {
+const m29 = (() => {
 const layouts = [
   { limit: 12, label: '基础回归', rooms: 4, clubs: 3, lunch: 1, gates: 1, stagger: 4 },
   { limit: 30, label: '小型校园', rooms: 4, clubs: 4, lunch: 2, gates: 2, stagger: 6 },
@@ -3830,10 +4289,10 @@ function activitySpace(place) {
 
 return {organizeCampus, activitySpace};
 })();
-const m30 = (() => {
+const m32 = (() => {
 const {DAY} = m3;
-const {clamp} = m8;
-const {random} = m6;
+const {clamp} = m6;
+const {random} = m12;
 
 // The decision layer receives local observations, never the backing Person objects.
 function observePeers(people, self, available) {
@@ -3846,6 +4305,8 @@ function interactionView(world, privacy = 0) {
   return { now: world.now, memory: world.rules.memory, maintenance: world.rules.maintenance,
     privacy, affect: world.rules.affect, affectFeedback: world.rules.affectFeedback, repairMemory: world.rules.repairMemory,
     relationshipPlay: world.rules.relationshipPlay,
+    balance: world.rules.balance,
+    livingBalance: world.rules.livingBalance,
     beliefFeedback: world.rules.information && world.rules.beliefFeedback, nextNoise: () => random(world) };
 }
 
@@ -3935,19 +4396,19 @@ function reflectAttraction(person, rel, other, outcome, today) {
 
 return {observePeers, interactionView, attentionLoad, spendAttention, recall, learn, maintainMemory, habitKey, practiceHabit, romanticSignal, reflectAttraction};
 })();
-const m29 = (() => {
+const m31 = (() => {
 const {DAY} = m3;
-const {clamp, record} = m8;
-const {random} = m6;
-const {attentionLoad, learn, recall, reflectAttraction, romanticSignal, spendAttention} = m30;
-const {keepsRelations} = m9;
-const {peerBeliefFactor} = m4;
-const {interactionFacts, privateKnowledge} = m15;
+const {clamp, record, requiresRecovery} = m6;
+const {random} = m12;
+const {attentionLoad, learn, recall, reflectAttraction, romanticSignal, spendAttention} = m32;
+const {keepsRelations} = m5;
+const {peerBeliefFactor} = m14;
+const {interactionFacts, privateKnowledge} = m17;
 const {canConfirmDating, emotionAt, experience, importance, ownRelationshipIntent, relationTransition} = m7;
-const {discussAppointment} = m5;
-const {exchangeLifeItem} = m13;
-const {relationshipSettlement} = m10;
-const {friendshipOpinion, settleFriendship} = m11;
+const {discussAppointment} = m11;
+const {exchangeLifeItem} = m15;
+const {relationshipSettlement} = m8;
+const {friendshipOpinion, lastCompanionship, settleFriendship} = m9;
 
 const emptyLink = () => ({ familiarity: 0, warmth: 0, trust: 0, closeness: 0, respect: 0, safety: 0,
   grievance: 0, attraction: 0, awareness: 0, count: 0, accepted: 0, last: -DAY, shared: {}, history: [] });
@@ -3962,6 +4423,8 @@ function rankPeers(view, person, observations) {
   const now = view.now;
   const options = [];
   for (const other of observations) {
+    if (view.livingBalance && now < (person.socialRetry?.[other.id]??0)) continue;
+    if (view.balance && person.socialUnavailable?.peer === other.id && now < person.socialUnavailable.until) continue;
     const link = person.relations[other.id];
     const impression = person.impressions[other.id];
     const since = now - (link?.last ?? -DAY * 3);
@@ -3981,8 +4444,18 @@ function rankPeers(view, person, observations) {
       '已表达的边界': Math.min(0, impression?.openness ?? 0) * 0.8,
       '有限波动': view.nextNoise() * 3
     };
-    if(view.relationshipPlay && since>=2*DAY && person.friendships?.[other.id]) {
-      factors['重新联系'] = Math.min(9,since/DAY*.6)*person.traits.sociability;
+    const friendship = person.friendships?.[other.id];
+    if(view.livingBalance){
+      factors['尝试认识新同伴']=known===0 ? (person.traits.curiosity+person.traits.sociability-1)*12 : 0;
+      factors['偏好熟悉相处']=friendship ? (1-person.traits.sociability)*person.traits.boundaries*16 : 0;
+    }
+    const sinceShared = view.balance && friendship ? now - Math.max(friendship.since, lastCompanionship(link) ?? friendship.since) : since;
+    if(view.relationshipPlay && sinceShared>=(view.balance ? 5 : 2)*DAY && friendship) {
+      factors['重新联系'] = Math.min(9,sinceShared/DAY*.6)*person.traits.sociability;
+    }
+    if (view.balance && now < (link?.romanceRetryAt ?? 0) && link?.ended) {
+      factors['分手后的距离'] = -Math.max(0, (link.experience?.hurt ?? 0) + person.traits.boundaries * 14 - 5) *
+        Math.max(0, 1 - (now - link.ended.at) / (36 * DAY));
     }
     const cognition = view.beliefFeedback ? peerBeliefFactor(person, other.id, now) : null;
     if (cognition?.evidence.length) factors['当前所信'] = cognition.interest + cognition.attitude + cognition.reliability + cognition.schedule;
@@ -4029,10 +4502,17 @@ function romanticIntent(person, id, now, privacy, affect = false, relationshipPl
   return willingness >= 23 ? { type: 'confess', factors, willingness } : null;
 }
 
-function socialProposal(view, person, observations) {
+function socialProposal(view, person, observations, available) {
   const options = rankPeers(view, person, observations);
-  if (!options.length) return null;
-  const choice = options[0];
+  for (const choice of options) {
+    const proposal = classifyProposal(view,person,choice);
+    if (!available || available(proposal))
+      return { ...proposal, alternatives: options.filter(row=>row.id!==choice.id).slice(0,3) };
+  }
+  return null;
+}
+
+function classifyProposal(view, person, choice) {
   const link = person.relations[choice.id];
   const now = view.now;
   const romance = romanticIntent(person, choice.id, now, view.privacy, view.affect, view.relationshipPlay);
@@ -4049,8 +4529,7 @@ function socialProposal(view, person, observations) {
   else if (person.state.workload > 64 && link.respect > 11) type = 'help';
   else if ((impression?.interest ?? 0) > 0.75 && now - (link.lastDepth ?? -2 * DAY) >= 3 * DAY) type = 'share';
   else if (link.closeness > 8 && (impression?.warmth ?? 0) >= 0.6 && now - (link.lastDepth ?? -2 * DAY) >= 2 * DAY) type = 'care';
-  return { id: choice.id, type, score: choice.score, factors: choice.factors, romance, beliefEvidence: choice.beliefEvidence,
-    alternatives: options.slice(1, 4) };
+  return { id: choice.id, type, score: choice.score, factors: choice.factors, romance, beliefEvidence: choice.beliefEvidence };
 }
 
 function relRepairCredit(link) {
@@ -4061,6 +4540,8 @@ function consent(view, recipient, offer) {
   const rel = recipient.relations[offer.id] ?? emptyLink();
   const romantic = ['confess','confirmDating','commit'].includes(offer.type);
   if (view.affect && offer.type === 'breakup') return { accepted: true, reason: '双方可以在场听清关系终止表达' };
+  if (view.livingBalance && offer.type !== 'lunch' && requiresRecovery(recipient.state))
+    return {accepted:false,reason:'身体需要休息，暂不参加'};
   if (view.relationshipPlay && offer.type==='friend' && !friendshipOpinion(recipient,offer.id,view.now))
     return {accepted:false,reason:'她还希望再相处一段时间'};
   if(view.relationshipPlay && offer.type==='affection') {
@@ -4122,7 +4603,7 @@ function reopenRomanticTopic(world, speaker, listener, topic, event) {
   return true;
 }
 
-function changePartnership(a, b, type, now, accepted) {
+function changePartnership(a, b, type, now, accepted, livingBalance) {
   if (!accepted) {
     if (type === 'confess') a.relations[b.id].romanceRetryAt = now + 28 * DAY;
     return;
@@ -4137,11 +4618,11 @@ function changePartnership(a, b, type, now, accepted) {
       person.partner.committedAt = now;
     }
   } else if (a.partner?.id === b.id && now - a.partner.lastCheckIn >= DAY &&
-      ['care', 'share', 'hangout', 'studyPair', 'help'].includes(type)) {
+      ['care', 'share', 'hangout', 'studyPair', 'help',...(livingBalance?['date']:[])].includes(type)) {
     for (const person of [a, b]) {
       person.partner.checkIns++;
       person.partner.lastCheckIn = now;
-      person.partner.nextCheckIn = now + 3 * DAY;
+      person.partner.nextCheckIn = now + (livingBalance ? 2+Math.round(person.traits.boundaries*4) : 3) * DAY;
     }
   }
 }
@@ -4184,7 +4665,7 @@ function resolveSocial(world, a, b, proposal, accepted, reason, response = { acc
   let relationStatus;
   if (world.rules.affect && transitions.includes(type)) {
     relationStatus=relationTransition(world, a, b, type, response, 'S' + event);
-  } else changePartnership(a, b, outcome === 'rejectRomance' ? type : outcome, now, accepted);
+  } else changePartnership(a, b, outcome === 'rejectRomance' ? type : outcome, now, accepted,world.rules.livingBalance);
   for (const [self, other, rel, initiator] of [[a, b, aLink, true], [b, a, bLink, false]]) {
     const previous = { ...rel };
     rel.count++;
@@ -4198,6 +4679,8 @@ function resolveSocial(world, a, b, proposal, accepted, reason, response = { acc
     const depth = ['help', 'studyPair', 'share', 'care', 'repair', 'hangout', 'confess', 'commit','date'].includes(outcome);
     const meaningful = depth && now - (rel.lastDepth ?? -DAY * 3) >= DAY;
     if (meaningful) rel.lastDepth = now;
+    if (world.rules.balance && accepted && (depth || ['lunch','friend'].includes(outcome))) rel.lastCompanionship = now;
+    if (world.rules.livingBalance && outcome==='date') rel.lastDate = now;
     const deltas = negative ? { warmth: -3, trust: -3.5, closeness: -1.6, safety: -4, grievance: 8 * (1.1 - comfort),
       attraction: -1.7 } : !accepted ? { respect: initiator ? 0.1 : 0.5, safety: initiator ? -0.7 : 0.3,
       attraction: outcome === 'rejectRomance' && initiator ? -5 : 0 } : {
@@ -4297,18 +4780,18 @@ function maintainSocial(person, now, maintenance) {
 
 return {emptyLink, socialTypes, rankPeers, romanticIntent, socialProposal, consent, reopenRomanticTopic, resolveSocial, maintainSocial};
 })();
-const m31 = (() => {
-const {activitySpace} = m27;
-const {attentionLoad, learn, spendAttention} = m30;
-const {clamp, record} = m8;
-const {emptyLink} = m29;
+const m33 = (() => {
+const {activitySpace} = m29;
+const {attentionLoad, learn, spendAttention} = m32;
+const {clamp, record, requiresRecovery} = m6;
+const {emptyLink} = m31;
 const {calendar, DAY} = m3;
-const {keepsRelations, socialEvidence} = m9;
-const {groupTurnInformation, personalGroupExperience} = m15;
-const {recordGroupExchange} = m18;
-const {peerBeliefFactor} = m4;
+const {keepsRelations, socialEvidence} = m5;
+const {groupTurnInformation, personalGroupExperience} = m17;
+const {recordGroupExchange} = m20;
+const {peerBeliefFactor} = m14;
 const {emotionAt, importance} = m7;
-const {relationshipSettlement} = m10;
+const {relationshipSettlement} = m8;
 
 const groupTypes = { lunch: '多人午餐', chat: '集体聊天', study: '共同学习',
   club: '社团活动', outing: '集体外出', walk: '临时结伴', groupExchange: '多人活动中的定向交流' };
@@ -4349,6 +4832,7 @@ function groupOffer(world, person, visible) {
   const active = visibleActivity(world, person.position);
   const current = active && { id: active.id, purpose: active.purpose, topic: active.topic, host: active.host };
   const purpose = current?.purpose ?? matchContext(person, person.position, world.now);
+  if (world.rules.balance && purpose === 'club' && person.enrollment?.status === 'alumni') return null;
   if (!purpose || purpose === 'lunch' || ['outing', 'walk'].includes(purpose) && world.weather === '大雨') return null;
   if (!current && (visible.length < 2 || world.occupancy[person.position].length < 3)) return null;
   if (world.now - (person.groupTried ?? -DAY) < (current ? 20 : 48)) return null;
@@ -4375,13 +4859,15 @@ function groupOffer(world, person, visible) {
 
 function inviteView(world, activity, present) {
   return { at: world.now, purpose: activity.purpose, topic: activity.topic, origin: activity.origin,
-    cost: world.rules.groupCost, guests: present.map(id => {
+    cost: world.rules.groupCost, livingBalance:world.rules.livingBalance, guests: present.map(id => {
       const person = world.people[id - 1];
       return { id, room: person.room, seat: person.school.seat };
     }) };
 }
 
 function invitation(view, person) {
+  if (view.livingBalance && view.purpose !== 'lunch' && requiresRecovery(person.state))
+    return {accepted:false,reason:'身体需要休息，暂不参加'};
   const opinion = groupOpinion(person, view.purpose);
   const company = view.guests.filter(row => row.id !== person.id);
   const confidence = Math.max(0, ...company.map(row => (person.relations[row.id]?.trust ?? 0) / 6));
@@ -4421,6 +4907,7 @@ function joinGathering(world, activity, person, service, selfInitiated = false) 
   if (present.length >= activity.cap || deadline - world.now < 8) return false;
   service.sync(person);
   if (activity.purpose === 'club' && person.club !== activity.place) return false;
+  if (world.rules.balance && activity.purpose === 'club' && person.enrollment?.status === 'alumni') return false;
   const answer = person.id === world.player?.id && selfInitiated ? { accepted: true, reason: '本人选择加入' } :
     invitation(inviteView(world, activity, present.map(member => member.id)), person);
   eyewitness(world, activity, { kind: 'offer', person: person.id, from: selfInitiated ? person.id : activity.host,
@@ -4441,10 +4928,11 @@ function beginGathering(world, person, proposal, service) {
   if (visibleActivity(world, person.position)?.purpose === proposal.purpose) return false;
   const origin = person.position;
   const purpose = proposal.purpose;
-  const place = purpose === 'walk' ? origin === 'park' ? 'street' : 'park' :
+  if (world.rules.balance && purpose === 'club' && person.enrollment?.status === 'alumni') return false;
+  const place = proposal.planned ? origin : purpose === 'walk' ? origin === 'park' ? 'street' : 'park' :
     purpose === 'outing' && origin !== 'park' ? 'park' : origin;
   const travel = origin === place ? 0 : service.travel(origin, place);
-  const end = Math.min(world.now + timing[purpose], Math.floor(world.now / DAY) * DAY + world.places[place].open[1]);
+  const end = Math.min(proposal.planned?.end??world.now + timing[purpose], Math.floor(world.now / DAY) * DAY + world.places[place].open[1]);
   const capacity = place === origin ? world.places[place].cap : service.free(place);
   const cap = Math.min(maximum[purpose], capacity);
   if (end - world.now - travel < 12 || cap < 3) return false;
@@ -4452,7 +4940,9 @@ function beginGathering(world, person, proposal, service) {
     origin, place, start: world.now, end, cap, phase: travel ? 'travel' : 'present',
     arrival: world.now + travel, members: {}, peak: 0, lastSpeaker: 0, round: 0, version: 0, exchanges: 0 };
   const candidates = world.occupancy[origin].map(id => world.people[id - 1]).filter(other => other.id !== person.id && other.id !== world.player?.id &&
-    (purpose !== 'club' || other.club === person.club) && service.deadline(other, activity) - world.now - travel >= 9);
+    (purpose !== 'club' || other.club === person.club && (!world.rules.balance || other.enrollment?.status !== 'alumni')) &&
+    (!proposal.planned||proposal.planned.responses[other.id]==='accept')&&
+    service.deadline(other, activity) - world.now - travel >= 9);
   candidates.sort((a, b) => {
     const priority = other => (person.relations[other.id]?.trust ?? 0) * 0.2 +
       (other.room === person.room && Math.abs(other.school.seat - person.school.seat) <= 1 ? 9 : 0) +
@@ -4470,7 +4960,7 @@ function beginGathering(world, person, proposal, service) {
     if (answer.accepted) chosen.push(peer);
   }
   const hostUntil = service.deadline(person, activity);
-  if (chosen.length < 2 || hostUntil - world.now - travel < 9) {
+  if (chosen.length < (proposal.planned?1:2) || hostUntil - world.now - travel < 9) {
     world.groupTotals.failed++;
     service.trace(activity, { at: world.now, kind: 'failed', host: person.id, purpose, place: origin, offered });
     return false;
@@ -4514,6 +5004,7 @@ function contact(world, activity, a, b) {
     rel.count++;
     rel.accepted++;
     rel.last = world.now;
+    if (world.rules.balance) rel.lastCompanionship = world.now;
     rel.shared.groupExchange = (rel.shared.groupExchange ?? 0) + 1;
     rel.familiarity = clamp(rel.familiarity + 0.8 * (1 - rel.familiarity / 100));
     rel.warmth = clamp(rel.warmth + (self.interests[activity.topic] + 0.08) * (1 - rel.warmth / 85));
@@ -4801,42 +5292,51 @@ function maintainCircles(world, emit) {
 
 return {groupTypes, groupOpinion, visibleActivity, groupOffer, invitation, joinGathering, beginGathering, leaveGathering, tickGathering, maintainCircles};
 })();
-const m28 = (() => {
+const m30 = (() => {
 const {agenda, calendar, DAY, dinnerTime} = m3;
-const {access, freeSpace, routes} = m12;
-const {random} = m6;
-const {socialProposal} = m29;
-const {attentionLoad, habitKey, interactionView} = m30;
-const {groupOffer} = m31;
-const {appointmentCandidate, datePurpose} = m5;
-const {catalog, remainingStock, shoppingNeed} = m13;
-const {activityQuote, npcVariant} = m20;
+const {access, freeSpace, routeFare, routes} = m13;
+const {random} = m12;
+const {socialProposal} = m31;
+const {attentionLoad, habitKey, interactionView} = m32;
+const {groupOffer} = m33;
+const {appointmentCandidate, dateInvitation, datePurpose} = m11;
+const {catalog, homeMealSource, remainingStock, shoppingNeed} = m15;
+const {activityQuote, npcVariant} = m22;
+const {requiresRecovery} = m6;
+const {campusProgram, programUnavailable} = m4;
+const {groupPlanFor} = m10;
 
 const actions = {
   sleep: '睡眠', meal: '用餐', move: '移动', class: '上课', exam: '考试', study: '自习', rest: '休息',
   leisure: '娱乐', shop: '购物', sport: '运动', club: '社团活动', social: '社交',
-  alone: '独处恢复', chore: '家务', wait: '等候', idle: '无安排停留', group: '多人活动', campusEvent: '校园活动'
+  alone: '独处恢复', chore: '家务', wait: '等候', idle: '无安排停留', group: '多人活动', campusEvent: '校园活动',
+  datePlan:'商量约会'
 };
 
 const flexible = new Set(['rest', 'wait', 'leisure', 'alone', 'idle']);
-const duration = { meal: 24, study: 50, rest: 28, leisure: 42, shop: 10, sport: 43, club: 55, alone: 35, chore: 34, social: 19, idle: 12 };
+const duration = { meal: 24, study: 50, rest: 28, leisure: 42, shop: 10, sport: 43, club: 55, alone: 35, chore: 34,
+  social: 19, idle: 12, datePlan:8 };
 
-function decide(world, person, observations) {
+function decide(world, person, observations, socialAvailable) {
   const now = world.now;
   const today = calendar(now);
   const s = person.state;
   const t = person.traits;
   const places = world.places;
   const location = places[person.position];
-  const paths = routes(places, person.position, world.weather);
+  const balance = world.rules.livingBalance;
+  const walk = balance && person.savings < 500;
+  const paths = routes(places, person.position, world.weather, walk);
   const plan = agenda(person, now);
   const obligation = plan.find(item => item.kind === 'obligation' && now < item.end);
   const readyBy = obligation ? obligation.start - paths[obligation.place].minutes : Infinity;
   const proposal = location.activities.includes('social') && today.local >= 445 && today.local < 1120 ?
-    socialProposal(interactionView(world, location.privacy), person, observations) : null;
+    socialProposal(interactionView(world, location.privacy), person, observations, socialAvailable) : null;
   const gather = today.local >= 445 && today.local < 1160 ? groupOffer(world, person, observations) : null;
   const list = [];
   const careUrgent = s.health < 55 || s.hunger >= 76 || s.sleep >= 91;
+  const severe = balance && requiresRecovery(s);
+  const agreed = world.rules.affect && world.rules.appointments ? appointmentCandidate(world, person) : null;
   const classSoon = obligation && now >= readyBy - 5;
   const currentRoutine = person.routine[habitKey(person.position, now)] ?? {};
   const postponed = person.daily.studyDelay ?? 0;
@@ -4847,19 +5347,25 @@ function decide(world, person, observations) {
     const start = Math.max(arrival, options.start ?? arrival);
     const careActivity = ['meal', 'sleep', 'rest'].includes(type);
     const schoolDeadline = obligation && obligation.start > now && !options.fixed && !(careUrgent && careActivity) ?
-      obligation.start - routes(places, place, world.weather)[obligation.place].minutes : Infinity;
+      obligation.start - routes(places, place, world.weather, walk)[obligation.place].minutes : Infinity;
     const openEnd = places[place].open[1] < DAY ? today.day * DAY + places[place].open[1] : Infinity;
-    const end = Math.min(options.end ?? start + duration[type], schoolDeadline, openEnd);
-    const variant = npcVariant(world,person,type,place,start,options);
+    const leaveForMeeting=world.rules.campusLife&&agreed&&person.id!==world.player?.id&&!options.proposal?.appointment&&
+      !careActivity&&!options.fixed&&!severe&&now<agreed.start?
+      agreed.start-(routes(places,place,world.weather,walk)[agreed.place]?.minutes??Infinity):Infinity;
+    const end = Math.min(options.end ?? start + duration[type], schoolDeadline, openEnd, leaveForMeeting);
+    const variant = options.program ? undefined : npcVariant(world,person,type,place,start,options);
     const cost = activityQuote(variant,options.cost ?? (type === 'shop' ? 290 : type === 'meal' && place.startsWith('canteen') ? 220 :
       type === 'meal' && place === 'shop' ? 320 : 0));
-    const fare = world.school && path.edges.some(edge => [edge.from, edge.to].includes('station') &&
-      [edge.from, edge.to].includes('gate')) ? 170 : 0;
-    const reason = options.exclude || (!places[place].activities.includes(type) ? '地点不支持' : '') ||
+    const fare = world.school ? routeFare(path) : 0;
+    const keepForLunch = balance && type === 'shop' && options.item !== 'food' ? 260 : 0;
+    const activity = type === 'datePlan' ? 'social' : type;
+    const reason = options.exclude || (!options.program && !places[place].activities.includes(activity) ? '地点不支持' : '') ||
       (end - start < (['class', 'exam', 'campusEvent'].includes(type) ? 1 : 6) ? '可用时间不足' : '') ||
       access(places[place], person, arrival, end) ||
+      (type === 'meal' && homeMealSource(world,person,place,start) === 'emptyPantry' ? '家中备餐已用完' : '') ||
       (person.position !== place && freeSpace(world, place, person.id) <= 0 ? '场地席位均已到场或预占' : '') ||
       (cost + fare > person.savings ? '预算不足' : '') ||
+      (keepForLunch && cost+fare+keepForLunch>person.savings ? '先保留下一餐预算' : '') ||
       (person.household && place !== person.home && !Object.values(person.homeRooms ?? {}).includes(place) && type !== 'class' && type !== 'exam' &&
         (today.local >= person.household.curfew || end % DAY > person.household.curfew) ? '接近家庭归家时限' : '') ||
       (['sport'].includes(type) && (s.health < 55 || s.fatigue > 84) ? '身体负担过高' : '');
@@ -4871,16 +5377,23 @@ function decide(world, person, observations) {
         7 + t.conscientiousness * 8 : 0,
       '同一活动已持续较久': !options.fixed && consecutive && previous.streak > 1 ? -Math.min(32, previous.streak * 7) : 0 };
     if (type === 'alone') terms['环境私密度'] = places[place].privacy * 10;
+    if (severe) {
+      if (type === 'sleep') terms['需要实际睡眠'] = Math.max(0,s.sleep-72)*3.3;
+      else if (type === 'meal') terms['需要补充食物'] = Math.max(0,s.hunger-70)*2.7;
+      else if (type === 'rest') terms['暂时休息'] = s.health < 50 ? 8 : 0;
+      else if (!(options.fixed && s.health >= 55 && s.sleep < 95 && s.hunger < 97))
+        terms['推迟非必要活动'] = -35;
+    }
     if (places[place].environment === '室外' && ['雨', '大雨'].includes(world.weather)) {
       terms['风雨'] = world.weather === '大雨' ? -39 : -23;
     }
     if (!reason && !options.fixed) terms['有限波动'] = (random(world) - 0.5) * 4;
     const score = reason ? null : Object.values(terms).reduce((sum, term) => sum + term, 0);
     list.push({ type, place, arrival, start, end, cost, fare: fare || undefined, factors: terms, score, excluded: reason, proposal: options.proposal,
-      item: options.item, variant,
+      item: options.item, variant, walk:walk||undefined,
       subject: options.subject ?? (variant === 'homework' ?
         Object.keys(person.academic.homework).find(key => person.academic.homework[key].left > 0) : undefined),
-      teacher: options.teacher, activity: options.activity });
+      teacher: options.teacher, activity: options.activity,program:options.program });
   }
 
   if (obligation) add(obligation.type, obligation.place, {
@@ -4890,7 +5403,7 @@ function decide(world, person, observations) {
     '出门压力': -Math.max(0, s.stress - 64) * (1 - t.regulation) * 0.82
   }, {
     fixed: true, ...obligation, exclude: s.health < 37 ||
-      person.attendance.excused === today.day && (s.health < 57 || s.sleep > 72) ? '身体不适，暂缓返课' :
+      person.attendance.excused === today.day && (s.health < 57 || s.sleep > 72 || balance && s.hunger > 90) ? '身体不适，暂缓返课' :
       !classSoon ? '尚未到通学时间' : ''
   });
   const bedtime = today.local >= person.habits.bed - paths[person.home].minutes ||
@@ -4898,7 +5411,8 @@ function decide(world, person, observations) {
   const morning = today.local < person.habits.wake;
   const nightEnd = today.day * DAY + person.habits.wake + (bedtime ? DAY : 0);
   add('sleep', person.home, { '睡意': s.sleep * 0.87, '习惯就寝': bedtime || morning ? 100 : -38,
-    '身体不适': s.health < 56 ? 30 : 0 }, { end: bedtime || morning ? nightEnd : now + paths[person.home].minutes + 50,
+    '身体不适': s.health < 56 ? 30 : 0 }, { end: bedtime || morning ? nightEnd :
+      now + paths[person.home].minutes + (severe ? Math.max(50,Math.min(150,Math.ceil((s.sleep-67)/.21))) : 50),
     exclude: !bedtime && !morning && s.sleep < 58 ? '暂无午睡需求' : '' });
   const ate = now - (person.daily.lastMeal ?? -DAY) < 80;
   const breakfast = today.local >= person.habits.wake && today.local < person.habits.wake + 48;
@@ -4933,7 +5447,8 @@ function decide(world, person, observations) {
       item.place === place && item.start <= now && now < item.end);
     add('study', place, { '学习负担': s.workload * 0.77, '长期学业目标': person.values.achievement * 21,
       '学习偏好': person.interests.reading * (place === 'library' ? 23 : 11), '注意力不足': -(100 - s.attention) * 0.32,
-      '休息日计划': readingPlan ? 11 : 0, '考试周期': today.exam ? 18 : 0,
+      '休息日计划': readingPlan ? 11 : 0,
+      '考试周期': today.exam && (!world.rules.balance || person.enrollment?.status !== 'alumni') ? 18 : 0,
       '当前志向': person.academic?.path === '继续升学' ? 8 : 0,
       '进度欠账': Math.min(24, postponed * (2 + t.conscientiousness * 2.2)),
       '面对困难的回避': -Math.max(0, s.stress + s.fatigue * 0.5 - 42) * (1 - t.regulation) * 0.76 });
@@ -4968,13 +5483,34 @@ function decide(world, person, observations) {
   add('social', person.position, { '孤独感': s.loneliness * 0.57, '社交偏好': t.sociability * 26,
     '伙伴选择': (proposal?.score ?? 0) * 0.56, '个人边界': -t.boundaries * 14,
     '社交疲劳': -s.socialFatigue * 0.58, '注意力机会成本': world.rules.maintenance ? -attentionLoad(person, now) * 0.89 : 0,
+    '社交精力个人差异': balance ? -s.socialFatigue*(t.boundaries*(1-t.sociability)*0.42) : 0,
     '希望表达心意': proposal?.romance ? 16 : 0 },
   { proposal, exclude: proposal ? '' : '没有同地点可邀约对象' });
-  const agreed = world.rules.affect && world.rules.appointments ? appointmentCandidate(world, person) : null;
   if (agreed) add('social', agreed.place, agreed.terms, { start: agreed.start, end: agreed.end,
-    proposal: { id: agreed.peer, type: datePurpose(agreed.purpose)?'date':agreed.purpose,
-      intent:datePurpose(agreed.purpose)?agreed.purpose:undefined, appointment: agreed.id } });
+    proposal: { id: agreed.peer, type: datePurpose(agreed.purpose)?'date':
+      ({readTogether:'studyPair',shopTogether:'hangout',walkHome:'hangout'})[agreed.purpose]??agreed.purpose,
+      intent:datePurpose(agreed.purpose)||world.rules.campusLife?agreed.purpose:undefined, appointment: agreed.id } });
+  const date = location.activities.includes('social') && today.local>=470 && today.local<1090 ?
+    dateInvitation(world,person,observations) : null;
+  if (date) add('datePlan',person.position,{
+    '本人希望安排陪伴': 44+date.score,
+    '身心负担': -(s.socialFatigue*.43+Math.max(0,s.workload-30)*.27+Math.max(0,s.sleep-50)*.5)
+  },{proposal:date});
   if (gather) add('group', person.position, gather.terms, { proposal: gather, end: now + gather.duration });
+  const groupPlan=groupPlanFor(world,person);
+  if(groupPlan){
+    const arrival=now+paths[groupPlan.place].minutes;
+    add('rest',groupPlan.place,{'已接受多人约定':88+person.values.reliability*17},
+      {end:Math.min(groupPlan.end,Math.max(arrival+10,groupPlan.start+10))});
+  }
+  for(const row of campusProgram(world,person)){
+    const arrival=now+paths[row.place].minutes;
+    if(arrival<row.from-22||arrival+row.minutes>row.to)continue;
+    add(row.body,row.place,{'校园活动机会':34+row.appeal*20,'个人兴趣':
+      (row.body==='sport'?person.interests.sport:row.role==='performance'?person.interests.music:person.interests.reading)*24,
+      '当前体力':-s.fatigue*.25,'正事优先':obligation&&obligation.start<=now?-65:0},
+    {program:row,cost:row.cost,start:row.from,end:Math.max(arrival,row.from)+row.minutes,exclude:programUnavailable(world,person,row)});
+  }
   add('rest', person.position, { '疲劳': s.fatigue * 0.82, '舒适需求': (100 - s.comfort) * 0.35,
     '缓解压力': s.stress * 0.28, '随时可休息': 16 });
   add('idle', person.position, { '暂时没有紧迫需求': 14 + (100 - Math.max(s.hunger, s.sleep, s.fatigue)) * 0.14,
@@ -4987,15 +5523,16 @@ function decide(world, person, observations) {
 
 return {actions, flexible, decide};
 })();
-const m32 = (() => {
+const m34 = (() => {
 const {agenda, calendar, DAY} = m3;
-const {record} = m8;
+const {record} = m6;
 
-function checkAbsence(person, now) {
+function checkAbsence(person, now, livingBalance = false) {
   const day = calendar(now);
   const obligation = agenda(person, now).find(slot => slot.kind === 'obligation' && now < slot.end);
   if (!obligation || now < obligation.start - 50 || person.attendance.excused === day.day) return;
-  if (person.state.health < 39 || person.state.sleep >= 95 && person.state.fatigue >= 84) {
+  if (person.state.health < 39 || person.state.sleep >= 95 && person.state.fatigue >= 84 ||
+      livingBalance && person.state.health < 55 && Math.max(person.state.sleep,person.state.hunger) >= 91) {
     person.attendance.excused = day.day;
     person.attendance.lastLeave = now;
     record(person, now, { kind: 'attendance', type: 'leave', place: person.position, reason: '身体负担达到请假条件' });
@@ -5038,15 +5575,15 @@ function attendanceDay(person, now) {
 
 return {checkAbsence, enterClass, attendanceDay};
 })();
-const m33 = (() => {
+const m35 = (() => {
 const {academicDay, subjects} = m3;
-const {clamp, record} = m8;
-const {population} = m26;
-const {random} = m6;
-const {invalidateRoutes} = m12;
-const {consumeSupply, householdDay, trackExpense} = m13;
-const {expandResidence} = m20;
-const {clubPrograms, activityNames} = m21;
+const {clamp, record} = m6;
+const {population} = m28;
+const {random} = m12;
+const {invalidateRoutes} = m13;
+const {consumeSupply, householdDay, trackExpense} = m15;
+const {expandResidence} = m22;
+const {clubPrograms, activityNames} = m23;
 
 const sequence = Object.keys(subjects);
 
@@ -5359,32 +5896,34 @@ function schoolActivity(world, person, mode, elapsed) {
 
 return {initializeSchool, rebuildSchoolOrganizations, setPlayerClub, schoolDay, schoolActivity};
 })();
-const m25 = (() => {
-const {campus, population} = m26;
-const {organizeCampus, activitySpace} = m27;
+const m27 = (() => {
+const {campus, population} = m28;
+const {organizeCampus, activitySpace} = m29;
 const {agenda, calendar, DAY, targetMinute} = m3;
-const {dequeue, enqueue, random} = m6;
-const {access, freeSpace, routes} = m12;
-const {decide, flexible} = m28;
-const {clamp, history, projected, record, syncPerson} = m8;
-const {consent, maintainSocial, rankPeers, resolveSocial} = m29;
-const {interactionView, maintainMemory, observePeers, practiceHabit} = m30;
-const {attachNewObserver, attachObservation, capture, socialDay} = m9;
-const {attendanceDay, checkAbsence, enterClass} = m32;
-const {beginGathering, joinGathering, leaveGathering, maintainCircles, tickGathering, visibleActivity} = m31;
-const {maintainBeliefs} = m4;
-const {informationDay, informationRecord, informationRules, initializeInformation, privateKnowledge} = m15;
+const {dequeue, enqueue, random} = m12;
+const {access, freeSpace, routeFare, routes} = m13;
+const {decide, flexible} = m30;
+const {clamp, history, projected, record, requiresRecovery, syncPerson} = m6;
+const {consent, maintainSocial, rankPeers, resolveSocial} = m31;
+const {interactionView, maintainMemory, observePeers, practiceHabit} = m32;
+const {attachNewObserver, attachObservation, capture, socialDay} = m5;
+const {attendanceDay, checkAbsence, enterClass} = m34;
+const {campusDaily, campusProgram, finishProgram, programUnavailable} = m4;
+const {cancelGroupPlan, proposeGroupPlan, sweepGroupPlans} = m10;
+const {beginGathering, joinGathering, leaveGathering, maintainCircles, tickGathering, visibleActivity} = m33;
+const {maintainBeliefs} = m14;
+const {informationDay, informationRecord, informationRules, initializeInformation, privateKnowledge} = m17;
 const {affectRules, canConfirmDating, maintainAffect} = m7;
-const {friendshipOpinion} = m11;
-const {cancelAppointment, completeAppointment, dateEligible, datePurpose, expireAppointment, personalAppointments, proposeAppointment, registerArrival, remoteCancelAppointment} = m5;
-const {initializeSchool, rebuildSchoolOrganizations, schoolActivity, schoolDay, setPlayerClub} = m33;
-const {catalog, remainingStock, retailAt, settlePlayerStock, settlePurchase, trackExpense} = m13;
-const {checkPhoneBetweenActivities, dailyPhone, deliverPhone, exchangeContacts, readPhone, sendPhone} = m14;
-const {rememberedTogether, talkIntents} = m16;
-const {profileFor} = m17;
-const {availableDuration, decorateLifeChoices, finishLife, homeAccess, npcVariant, onSchoolGround} = m20;
-const {clothingPurchase, clothingRule, completeWardrobe, npcWardrobe, packSchoolKit, settleBody, setupWardrobe, tradeClothing, transitionShoes, visibleAppearance, wardrobeAction, wardrobeDay} = m22;
-const {endStaleExchange, groupExchangeOptions, groupTopic, pairExchange, pairTopicOptions, recordGroupIntent, recordGroupMembership, startNpcExchange} = m18;
+const {friendshipOpinion} = m9;
+const {cancelAppointment, completeAppointment, confirmMeeting, dateEligible, datePurpose, expireAppointment, offerDate, personalAppointments, proposeAppointment, registerArrival, remoteCancelAppointment} = m11;
+const {initializeSchool, rebuildSchoolOrganizations, schoolActivity, schoolDay, setPlayerClub} = m35;
+const {catalog, homeMealSource, remainingStock, retailAt, settleHomeMeal, settlePlayerStock, settlePurchase, trackExpense, weeklyAllowance} = m15;
+const {checkPhoneBetweenActivities, dailyPhone, deliverPhone, exchangeContacts, readPhone, sendPhone} = m16;
+const {rememberedTogether, talkIntents} = m18;
+const {profileFor} = m19;
+const {availableDuration, decorateLifeChoices, finishLife, homeAccess, npcVariant, onSchoolGround} = m22;
+const {clothingPurchase, clothingRule, completeWardrobe, npcWardrobe, packSchoolKit, settleBody, setupWardrobe, tradeClothing, transitionShoes, visibleAppearance, wardrobeAction, wardrobeDay} = m24;
+const {endStaleExchange, groupExchangeOptions, groupTopic, pairExchange, pairTopicOptions, recordGroupIntent, recordGroupMembership, startNpcExchange} = m20;
 
 const VERSION = 7;
 const START = 360;
@@ -5479,6 +6018,7 @@ function createWorld({ seed = 20260408, count = 12, rules = {}, observation = {}
 
 function daily(world) {
   const today = calendar(world.now);
+  if(world.rules.campusLife)sweepGroupPlans(world);
   dailyPhone(world);
   informationDay(world, world.now);
   if (world.observation.days) delete world.affectLog[today.day - world.observation.days - 1];
@@ -5495,6 +6035,7 @@ function daily(world) {
   });
   for (const person of world.people) {
     syncPerson(person, world.now);
+    if(world.rules.campusLife && world.school && world.now%DAY===0)campusDaily(world,person,today);
     if (world.wardrobe) wardrobeDay(world,person);
     if (person.soloSince !== undefined) {
       settleSolitude(world, person);
@@ -5514,9 +6055,10 @@ function daily(world) {
     if (today.school) person.metrics.expectedClassMinutes += person.enrollment ? agenda(person, world.now).filter(row =>
       ['class', 'exam'].includes(row.type)).reduce((total, row) => total + row.end - row.start, 0) : 340;
     if (today.weekday === 1 && today.day > 0) {
-      person.savings += person.allowance;
-      world.economy.issued += person.allowance;
-      record(person, world.now, { kind: 'resource', type: 'allowance', amount: person.allowance });
+      const amount = world.rules.livingBalance ? weeklyAllowance(person) : person.allowance;
+      person.savings += amount;
+      world.economy.issued += amount;
+      record(person, world.now, { kind: 'resource', type: 'allowance', amount });
     }
     if (today.school && person.enrollment?.status !== 'alumni') person.state.workload = clamp(person.state.workload + (today.exam ? 25 : 12));
     if (person.state.health < 66 && person.state.sleep < 38) person.state.health = clamp(person.state.health + 0.8);
@@ -5692,7 +6234,8 @@ function finish(world, person, interrupted = false) {
     }
     schoolActivity(world, person, mode, world.now - mode.start);
     finishLife(world, person, mode, world.now - mode.start);
-    if (sustained.has(mode.type) && !interrupted) {
+    finishProgram(world,person,mode);
+    if (sustained.has(mode.type) && !interrupted && !mode.program) {
       person.openActivity = { id: mode.activityId, type: mode.type, start: mode.activityStart, end: world.now,
         place: person.position, variant: mode.variant, subject: mode.subject };
     } else record(person, world.now, { kind: interrupted ? 'interrupt' : 'finish', type: mode.type,
@@ -5804,7 +6347,8 @@ function requestPlayer(world, details) {
   const serial = ++player.revision;
   player.pending = { ...details, at: world.now, serial };
   record(main, world.now, { kind: 'invitation', type: details.kind,
-    subtype: details.plan?.proposal.type ?? details.purpose, other: from.id, place: main.position,
+    subtype: details.plan?.proposal.type ?? details.purpose, other: from.id, place: details.slot?.place ?? main.position,
+    start:details.slot?.start,end:details.slot?.end,
     name: from.name, event: serial });
 }
 
@@ -5827,6 +6371,26 @@ function shareTask(world, person, purpose) {
   if (colleagues.length >= 3) beginGathering(world, person, { purpose }, service);
 }
 
+function socialDeadline(world, person, place) {
+  const obligation = agenda(person, world.now).find(item => item.kind === 'obligation' && item.end > world.now);
+  return obligation ? obligation.start - (routes(world.places, place, world.weather)[obligation.place]?.minutes ?? Infinity) : Infinity;
+}
+
+const routineContact = new Set(['meet','chat','share','care']);
+
+function socialObstacle(world, person, proposal, reply) {
+  const {now} = world;
+  const other = world.people[proposal.id-1];
+  if (!other || !other.position || other.position !== person.position) return '对象已离开';
+  if (other.mode && (!flexible.has(other.mode.type) || other.mode.protected) &&
+    !(world.rules.campusLife&&proposal.appointment&&other.mode.plan?.proposal?.appointment===proposal.appointment))
+    return '对象正在忙';
+  if (socialDeadline(world,other,person.position)-now<6) return '课程与通行冲突';
+  if (!reply && !proposal.appointment && other.id === world.player?.id && routineContact.has(proposal.type) &&
+    now-(world.player.lastOrdinaryInterrupt??-DAY)<60) return '普通接触稍后提示';
+  return null;
+}
+
 function beginSocial(world, person, plan, reply) {
   const now = world.now;
   const other = world.people[plan.proposal.id - 1];
@@ -5834,16 +6398,12 @@ function beginSocial(world, person, plan, reply) {
   if (plan.proposal.appointment && (!appointment || appointment.status !== 'agreed' ||
       person.position !== appointment.place || now < appointment.start || now >= appointment.end - 5)) return false;
   if (appointment) registerArrival(world, appointment, person);
-  if (!other || other.position !== person.position || other.mode && (!flexible.has(other.mode.type) || other.mode.protected)) return false;
+  if (socialObstacle(world,person,plan.proposal,reply)) return false;
   const date=world.rules.relationshipPlay&&plan.proposal.type==='date';
   if(date&&!dateEligible(person,other,now))return false;
-  const safeUntil = agenda(other, now).find(item => item.kind === 'obligation' && item.end > now);
-  const deadline = safeUntil ? safeUntil.start -
-    routes(world.places, person.position, world.weather)[safeUntil.place].minutes : Infinity;
-  if (deadline - now < 6) return false;
+  const deadline = socialDeadline(world, other, person.position);
   if (other.id === world.player?.id && !reply && !appointment) {
-    if (['meet','chat','share','care'].includes(plan.proposal.type)) {
-      if (now - (world.player.lastOrdinaryInterrupt ?? -DAY) < 60) return false;
+    if (routineContact.has(plan.proposal.type)) {
       world.player.lastOrdinaryInterrupt = now;
     }
     requestPlayer(world, { kind: 'social', from: person.id, plan });
@@ -5879,7 +6439,7 @@ function beginSocial(world, person, plan, reply) {
     if (sharedMeal) {
       member.savings -= mealPrice;
       world.economy.spent += mealPrice;
-      settlePurchase(world, member, { type: 'meal', cost: mealPrice });
+      settlePurchase(world, member, { type: 'meal', cost: mealPrice, category:date&&world.rules.livingBalance?'约会餐饮':undefined });
       if (world.dailyLife) record(member,now,{kind:'resource',type:'sharedMeal',amount:mealPrice});
       member.daily.lastMeal = now;
       if (!world.dailyLife || member.position.startsWith('canteen')) member.schoolMealDay = Math.floor(now / DAY);
@@ -5929,8 +6489,14 @@ function start(world, person, plan) {
   const now = world.now;
   const place = world.places[person.position];
   let reason = access(place, person, now, plan.end);
+  if(plan.program) {
+    const program=campusProgram(world,person).find(row=>row.key===plan.program.key&&row.place===person.position);
+    reason ||= !program || plan.end>program.to ? '活动时间已过' : programUnavailable(world,person,program);
+  }
   if (world.wardrobe)
     reason ||= clothingRule(world,person,plan.type,plan.subject,person.position);
+  if (plan.type === 'meal' && !plan.useItem && homeMealSource(world,person,person.position,now) === 'emptyPantry')
+    reason ||= '家中备餐已用完';
   if (!reason && plan.end > now && plan.cost <= person.savings && world.player && (plan.type === 'shop' || plan.useItem))
     reason = settlePlayerStock(world, person, plan);
   if (reason || plan.end <= now || plan.cost > person.savings) {
@@ -5957,17 +6523,43 @@ function start(world, person, plan) {
     return;
   }
   if (plan.start > now) {
-    wait(world, person, plan.start, plan, ['class', 'exam', 'campusEvent'].includes(plan.type));
+    if(world.rules.campusLife&&plan.proposal?.appointment){
+      const slot=world.appointments[plan.proposal.appointment];
+      if(slot&&slot.place===person.position)registerArrival(world,slot,person);
+    }
+    wait(world, person, plan.start, plan, ['class', 'exam', 'campusEvent'].includes(plan.type)||
+      Boolean(world.rules.campusLife&&plan.proposal?.appointment));
+    return;
+  }
+  if(plan.type==='datePlan') {
+    const peer=world.people[plan.proposal.id-1];
+    if(!socialObstacle(world,person,plan.proposal)&&person.partner?.id===peer.id) {
+      const slot=offerDate(world,person,peer);
+      if(slot&&peer.id===world.player?.id)requestPlayer(world,{kind:'appointment',from:person.id,purpose:slot.purpose,slot});
+    }
+    wait(world,person,plan.end);
     return;
   }
   if (plan.type === 'social') {
+    const reason=world.rules.livingBalance ? socialObstacle(world,person,plan.proposal) : null;
+    if(world.rules.livingBalance && !plan.proposal.appointment) record(person,now,{kind:'socialAttempt',
+      type:plan.proposal.type,other:plan.proposal.id,place:person.position});
     if (beginSocial(world, person, plan)) return;
     if (plan.proposal.appointment) {
       wait(world, person, Math.min(now + 7, Math.max(now + 1, plan.end)));
       return;
     }
+    if (world.rules.balance && person.id !== world.player?.id) {
+      if(world.rules.livingBalance){
+        const recent=person.socialRetry??={};
+        for(const [id,until] of Object.entries(recent)) if(until<=now)delete recent[id];
+        recent[plan.proposal.id]=now+({'对象已离开':14,'对象正在忙':22,'课程与通行冲突':45,
+          '普通接触稍后提示':12}[reason]??20);
+      } else person.socialUnavailable = { peer: plan.proposal.id, until: now + 45 };
+    }
     world.stats.failures++;
-    record(person, now, { kind: 'failure', type: 'social', place: person.position, reason: '邀约对象已离开或有课程义务' });
+    record(person, now, { kind: 'failure', type: 'social', place: person.position,
+      reason:world.rules.livingBalance ? reason??'互动条件已经变化' : '邀约对象已离开或有课程义务' });
     wait(world, person, now + 6);
     return;
   }
@@ -5985,6 +6577,7 @@ function start(world, person, plan) {
   person.savings -= plan.cost;
   world.economy.spent += plan.cost;
   settlePurchase(world, person, plan);
+  settleHomeMeal(world, person, plan);
   if (plan.type === 'meal') {
     person.daily.lastMeal = now;
     if (activitySpace(person.position) === 'lunch') person.schoolMealDay = Math.floor(now / DAY);
@@ -5995,15 +6588,15 @@ function start(world, person, plan) {
   const continuing = person.openActivity;
   const activityId = continuing?.id ?? (sustained.has(plan.type) ? ++person.activitySerial : undefined);
   changeMode(person, { type: plan.type, start: now, end: plan.end, cost: plan.cost,
-    subject: plan.subject, teacher: plan.teacher, activity: plan.activity, variant: plan.variant, item: plan.item ?? plan.useItem,
+    subject: plan.subject, teacher: plan.teacher, activity: plan.activity, variant: plan.variant, item: plan.item ?? plan.useItem,program:plan.program,
     activityId, activityStart: activityId !== undefined ? continuing?.start ?? now : undefined });
   delete person.openActivity;
   if (!continuing) person.metrics.counts[plan.type] = (person.metrics.counts[plan.type] ?? 0) + 1;
   const factors = Object.entries(plan.factors).sort((a, b) => b[1] - a[1]).slice(0, 2);
   record(person, now, { kind: continuing ? 'continue' : 'start', type: plan.type, place: person.position, end: plan.end,
     activity: activityId, cost: plan.cost, subject: plan.subject, event: plan.activity, variant: plan.variant, factors });
-  if (plan.type === 'meal' && activitySpace(person.position) === 'lunch') shareLunch(world, person);
-  if (['study', 'club'].includes(plan.type)) shareTask(world, person, plan.type);
+  if (!plan.program && plan.type === 'meal' && activitySpace(person.position) === 'lunch') shareLunch(world, person);
+  if (!plan.program && ['study', 'club'].includes(plan.type)) shareTask(world, person, plan.type);
   schedule(world, 'finish', plan.end, person);
 }
 
@@ -6014,11 +6607,12 @@ function choose(world, person) {
     return;
   }
   checkPhoneBetweenActivities(world, person);
-  checkAbsence(person, world.now);
+  checkAbsence(person, world.now, world.rules.livingBalance);
   const peopleHere = world.occupancy[person.position].map(id => world.people[id - 1]);
   const visible = observePeers(peopleHere, person, other => !other.mode ||
     flexible.has(other.mode.type) && !other.mode.protected);
-  const decision = decide(world, person, visible);
+  const available = world.rules.livingBalance ? proposal => !socialObstacle(world,person,proposal) : undefined;
+  const decision = decide(world, person, visible, available);
   person.decision = world.observation.decisions === 'none' ? null : decision;
   if (world.observation.decisions === 'all') capture(person, world.now, { kind: 'decision', decision });
   person.metrics.decisions++;
@@ -6029,7 +6623,10 @@ function choose(world, person) {
     return;
   }
   if (world.wardrobe) {
-    const choice=npcWardrobe(world,person,decision.chosen);
+    const chosen=decision.chosen;
+    const urgentCare=world.rules.livingBalance && (chosen?.factors['需要实际睡眠'] >= 65 ||
+      chosen?.factors['需要补充食物'] >= 55);
+    const choice=urgentCare ? null : npcWardrobe(world,person,chosen);
     if(choice) { beginWardrobe(world,person,choice.order,choice.action); return; }
     if(world.wardrobeRevision===2 && person.position!=='market' && !person.mode && person.state.hunger<68 &&
        person.state.sleep<72 && (decision.chosen?.score??0)<63) {
@@ -6082,8 +6679,8 @@ function executePlan(world, person, decision, selected) {
     if (related?.count) record(person, world.now, { kind: 'groupInfluence', type: plan.proposal.purpose,
       sourceTime: related.last, value: plan.factors['群体经历反馈'], reason: '选择同类共享活动候选' });
   }
-  const path = routes(world.places, person.position, world.weather)[plan.place];
-  if (person.openActivity && (person.openActivity.type !== plan.type || path.edges.length ||
+  const path = routes(world.places, person.position, world.weather, plan.walk)[plan.place];
+  if (person.openActivity && (plan.program || person.openActivity.type !== plan.type || path.edges.length ||
       world.dailyLife && (person.openActivity.variant !== plan.variant || person.openActivity.subject !== plan.subject) ||
       plan.start !== world.now || plan.cost)) flushActivity(person);
   if (path.edges.length) {
@@ -6151,7 +6748,8 @@ function playableChoices(world) {
     !other.mode || flexible.has(other.mode.type) && !other.mode.protected);
   const base = decide(peek, self, visible).candidates.filter(item => item.score !== null && item.type !== 'shop' &&
     (!item.proposal?.id || item.proposal.appointment) && homeAccess(main,item.place));
-  const paths = routes(world.places, main.position, world.weather);
+  const walk = world.rules.livingBalance && main.savings < 500;
+  const paths = routes(world.places, main.position, world.weather, walk);
   const simple = (type, duration, props = {}) => ({ type, place: main.position, start: now, end: now + duration,
     cost: 0, factors: {}, score: 0, ...props });
   const visitable = Object.keys(world.places).filter(place => place !== main.position &&
@@ -6159,9 +6757,9 @@ function playableChoices(world) {
   for (const place of visitable) {
     const trip = paths[place];
     const arrival = now + trip.minutes;
-    const fare = trip.edges.some(edge => [edge.from, edge.to].includes('station') && [edge.from, edge.to].includes('gate')) ? 170 : 0;
+    const fare = routeFare(trip);
     if (!access(world.places[place], main, arrival, arrival + 1) && freeSpace(world, place, main.id) > 0 && main.savings >= fare) {
-      base.push(simple('visit', trip.minutes + 1, { place, start: arrival, fare }));
+      base.push(simple('visit', trip.minutes + 1, { place, start: arrival, fare, walk }));
     }
   }
   if (main.home === main.position && !world.dailyLife) {
@@ -6204,6 +6802,7 @@ function playableChoices(world) {
     if (id === main.id) continue;
     const other = world.people[id - 1];
     if (other.mode && (!flexible.has(other.mode.type) || other.mode.protected || other.mode.group)) continue;
+    if (world.rules.balance && socialDeadline(world, other, main.position) - now < 6) continue;
     const link = main.relations[id];
     const list = link?.accepted ? ['meet','chat','question','share','courseTalk','thanks','care','help','concern','repair','plan'] :
       ['meet','chat','question','courseTalk'];
@@ -6248,6 +6847,7 @@ function playableChoices(world) {
     if(world.rules.relationshipPlay && dateEligible(main,other,now)) {
       if(main.position==='park'&&world.weather!=='大雨')list.push('dateWalk');
       if(main.position==='cafe'&&main.savings>=580)list.push('dateCafe');
+      if(world.rules.campusLife&&main.position==='bookshop')list.push('dateBooks');
     }
     if (world.places[main.position].privacy >= 0.30 && link?.accepted >= 4) {
       if (!main.partner && world.rules.relationshipPlay && canConfirmDating(link,now)) list.push('confirmDating');
@@ -6268,7 +6868,7 @@ function playableChoices(world) {
       const topic=intent.startsWith('shareInterest:')?intent.split(':')[1]:undefined;
       const type = (topic?'share':Object.hasOwn(talkIntents, intent) ? 'chat' : null) ?? ({ question: 'chat', courseTalk: 'chat', thanks: 'care', concern: 'repair',
         plan: 'chat', gift: 'care', borrow: 'share', contact: 'meet', support: 'help', coordinate: 'negotiate', lend: 'share', return: 'share',
-        expressInterest:'interest',dateWalk:'date',dateCafe:'date',holdHands:'affection',hug:'affection',
+        expressInterest:'interest',dateWalk:'date',dateCafe:'date',dateBooks:'date',holdHands:'affection',hug:'affection',
         birthdayGift:'care',birthdayTalk:'chat',comfort:'care',
         walk:'hangout',visitCafe:'lunch',visitBookshop:'hangout',pairedReview:'studyPair',shopClothes:'hangout',
         clothesTaste:'chat',clothesBorrow:'share',clothesReturn:'share',clothesGift:'share' })[intent] ?? intent;
@@ -6323,10 +6923,34 @@ function playerService(world, command) {
   if (command.service === 'readPhone') return readPhone(world,command.peer);
   const main = world.people[player.id - 1];
   if (player.pending) return '请先处理当面邀请';
+  if(command.service==='groupPlan'&&world.rules.campusLife){
+    if(command.verb==='cancel'){
+      const result=cancelGroupPlan(world,main,command.id);
+      if(result===true)player.revision++;
+      return result;
+    }
+    if(!main.position||main.mode)return '请先完成当前活动';
+    if(command.verb==='start'){
+      const row=world.groupPlans?.[command.id];
+      if(!row||row.host!==main.id||row.status!=='planned'||main.position!==row.place||
+          world.now<row.start||row.end-world.now<12)return '请在约定时间到达集合点。';
+      if(!beginGathering(world,main,{purpose:row.purpose,planned:row},groupService(world)))
+        return '现场还没有可一起开始的参加者。';
+      row.status='started';
+      row.attended=Object.keys(world.gatherings[main.mode.group].members).map(Number);
+      player.revision++;
+      return runPlayer(world,main,world.now+7,'action');
+    }
+    const result=proposeGroupPlan(world,main,command);
+    if(result===true)player.revision++;
+    return result;
+  }
   if (!main.position || main.mode) return '请先完成当前活动';
   const protectedPeriod = agenda(main, world.now).find(row => row.kind === 'obligation' && row.start <= world.now &&
     row.end > world.now && row.place === main.position);
-  if (protectedPeriod) return '请在课程或校园活动以外的时间操作';
+  if (protectedPeriod && !(world.rules.campusLife&&protectedPeriod.subject==='pe'&&
+    command.service==='wardrobe'&&command.verb==='dress'&&command.outfit==='sport'))
+    return '请在课程或校园活动以外的时间操作';
   if(command.service==='wardrobe') {
     const action=wardrobeAction(world,main,command);
     if(typeof action==='string')return action;
@@ -6465,7 +7089,8 @@ function respondPlayable(world, answer, serial) {
     return finishPlayerGroupCommand(world, main, circle, 'join');
   }
   if (request.kind === 'appointment') {
-    const agreed = answer === 'accept' && proposeAppointment(world, other, main, request.purpose, null, true);
+    const agreed = answer === 'accept' && (request.slot ? confirmMeeting(world,request.slot) :
+      proposeAppointment(world, other, main, request.purpose, null, true));
     if (agreed || answer !== 'accept') report(answer);
     if (!agreed) record(main, world.now, { kind: 'notice', other: other.id, reason: answer === 'accept' ?
       '这段时间没能约上，可以找机会再商量。' : answer === 'later' ? '你暂未答应见面。' : '你谢绝了这项约定。' });
@@ -6583,10 +7208,25 @@ function process(world, event) {
   if (event.kind === 'appointmentWake' || event.kind === 'appointmentEnd') {
     const slot = world.appointments[event.id];
     if (!slot) return;
+    if(world.rules.livingBalance && event.kind==='appointmentWake' && slot.status==='agreed' && datePurpose(slot.purpose) &&
+      world.now>=slot.start-18) {
+      const members=[slot.a,slot.b].filter(id=>id!==world.player?.id).map(id=>world.people[id-1]);
+      const unable=members.find(member=>requiresRecovery(projected(member,world.now)) ||
+        slot.purpose==='dateCafe'&&member.savings<580);
+      const rain=slot.purpose==='dateWalk'&&world.weather==='大雨';
+      if(unable||rain&&members.length){
+        remoteCancelAppointment(world,slot,(unable??members[0]).id,rain?'大雨妨碍户外活动':
+          requiresRecovery(projected(unable,world.now))?'身体需要休息':'预算已不够');
+        return;
+      }
+    }
     if (event.kind === 'appointmentEnd') expireAppointment(world, slot);
     else if (slot.status === 'agreed') for (const id of [slot.a, slot.b]) {
       const person = world.people[id - 1];
+      if(world.rules.campusLife&&person.mode?.plan?.proposal?.appointment===slot.id)continue;
       if (id === world.player?.id && person.mode?.plan?.proposal?.appointment === slot.id) continue;
+      if (world.rules.livingBalance && id !== world.player?.id && person.mode?.type === 'rest' &&
+        requiresRecovery(projected(person,world.now))) continue;
       if (person.position && !person.mode?.group && !person.mode?.protected && flexible.has(person.mode?.type)) {
         finish(world, person, true);
         schedule(world, 'decide', world.now, person);
@@ -6824,21 +7464,23 @@ return {VERSION, START, createWorld, setActionControl, actionContext, submitActi
 })();
 const m2 = (() => {
 const {academicDay, agenda, calendar, DAY, events, subjects} = m3;
-const {assessment} = m4;
-const {personalAppointments} = m5;
-const {access, routes} = m12;
-const {catalog, remainingStock, retailAt} = m13;
-const {phoneView} = m14;
-const {profileFor} = m17;
-const {exchangeContext, groupExchangeOptions, groupTopic} = m18;
-const {projected} = m8;
+const {campusProgram, campusRoles} = m4;
+const {groupPlanMenu} = m10;
+const {assessment} = m14;
+const {personalAppointments} = m11;
+const {access, routeFare, routes} = m13;
+const {catalog, remainingStock, retailAt} = m15;
+const {phoneView} = m16;
+const {profileFor} = m19;
+const {exchangeContext, groupExchangeOptions, groupTopic} = m20;
+const {projected} = m6;
 const {importance} = m7;
-const {relationshipView} = m10;
-const {expandCampus, homeAccess, lifestyleLabel} = m20;
-const {clothingRule, setupWardrobe, upgradeIdentity, visibleAppearance, wardrobeView} = m22;
-const {hairColors, hairStyles} = m24;
-const {activityNames, clubPrograms} = m21;
-const {cancelPlayableAppointment, continuePlayable, createWorld, executePlayable, gatheringInvitationReason, playerDate, playerGroupJoin, playGathering, playableChoices, playerService, playerCanStop, respondPlayable, restore, saveCore, stopPlayable, waitPlayable} = m25;
+const {relationshipView} = m8;
+const {expandCampus, homeAccess, lifestyleLabel, onSchoolGround} = m22;
+const {clothingRule, setupWardrobe, upgradeIdentity, visibleAppearance, wardrobeView, whereToChange} = m24;
+const {hairColors, hairStyles} = m26;
+const {activityNames, clubPrograms} = m23;
+const {cancelPlayableAppointment, continuePlayable, createWorld, executePlayable, gatheringInvitationReason, playerDate, playerGroupJoin, playGathering, playableChoices, playerService, playerCanStop, respondPlayable, restore, saveCore, stopPlayable, waitPlayable} = m27;
 
 const defaults = { name: '朝仓结月', birthday: '2010-09-18', height: 158, look: '深棕色短发',
   reading: 0.63, sport: 0.48, music: 0.58, academic: 0.58, athletic: 0.51, savings: 4200,
@@ -6852,7 +7494,7 @@ function defaultPlayer() {
   return { ...defaults };
 }
 
-function newGame(input = {}, { dailyLife = false, wardrobe = false, relationships = false } = {}) {
+function newGame(input = {}, { dailyLife = false, wardrobe = false, relationships = false, balance = false, livingBalance = false, campusLife = false } = {}) {
   const fields = { ...defaults, ...input };
   const text = (key, max) => String(fields[key] ?? '').trim().slice(0, max);
   const score = key => Number.isFinite(Number(fields[key])) ? Math.max(0.15, Math.min(0.9, Number(fields[key]))) : defaults[key];
@@ -6873,7 +7515,8 @@ function newGame(input = {}, { dailyLife = false, wardrobe = false, relationship
   };
   const world = createWorld({ count: Number(fields.count) === 12 ? 12 : 30, seed: integer('seed', 1, 2147483647), schoolLife: true,
     observation: { days: 0, decisions: 'none', relations: false }, player: config,
-    ...(relationships ? {rules:{relationshipPlay:true}} : {}) });
+    rules: { ...(relationships ? {relationshipPlay:true} : {}), ...(balance ? {balance:true} : {}),
+      ...(livingBalance ? {livingBalance:true} : {}),...(campusLife ? {campusLife:true} : {}) } });
   if (dailyLife || wardrobe) expandCampus(world);
   if (wardrobe) {
     world.wardrobe=true;
@@ -6894,13 +7537,16 @@ function newGame(input = {}, { dailyLife = false, wardrobe = false, relationship
   return world;
 }
 
-function openGame(serialized, { dailyLife = false, wardrobe = false, relationships = false } = {}) {
+function openGame(serialized, { dailyLife = false, wardrobe = false, relationships = false, balance = false, livingBalance = false, campusLife = false } = {}) {
   const world = restore(serialized, { observation: { days: 0, decisions: 'none', relations: false } });
   const player = world.player;
   if (!player || world.people[player.id - 1]?.id !== player.id || !Array.isArray(player.events) ||
       !Array.isArray(player.actions) || !player.known || !player.visits) throw new Error('这个文件没有可玩的主角资料。');
   if (dailyLife || wardrobe) expandCampus(world);
   if (relationships) world.rules.relationshipPlay = true;
+  if (balance) world.rules.balance = true;
+  if (livingBalance) world.rules.livingBalance = true;
+  if (campusLife) world.rules.campusLife = true;
   if (wardrobe && !world.wardrobe) {
     world.wardrobe=true;
     for(const student of world.people)setupWardrobe(world,student,{legacy:true});
@@ -6978,13 +7624,14 @@ function gameView(world,{agendaDay}={}) {
       status: slot.status, purpose: slot.purpose, other: peer.name, canCancel: !player.pending && !self.mode &&
         ['pending', 'agreed'].includes(slot.status) && localIds.includes(peer.id) && !peer.mode?.protected };
   });
-  const routesHere = self.position ? routes(world.places, self.position, world.weather) : {};
+  const walking = world.rules.livingBalance && self.savings<500;
+  const routesHere = self.position ? routes(world.places, self.position, world.weather,walking) : {};
   const routeInfo = Object.entries(world.places).filter(([id]) =>
     homeAccess(self,id) && (!id.startsWith('room') || id === self.room || world.dailyLife && world.places[self.position]?.edges[id])).map(([id, place]) => {
     const path = routesHere[id];
     const arrival = now + (path?.minutes ?? 0);
     const restriction = path ? access(place, self, arrival, arrival + 1) : '移动途中';
-    const fare = path?.edges.some(edge => [edge.from, edge.to].includes('station') && [edge.from, edge.to].includes('gate')) ? 170 : 0;
+    const fare = path ? routeFare(path) : 0;
     return { id, name: place.name, x: place.x, y: place.y, open: [...place.open], adjacent: Boolean(world.places[self.position]?.edges[id]),
       visited: player.visits[id] !== undefined, minutes: path?.minutes, fare, restriction,
       via: path?.edges.map(edge => world.places[edge.to].name) ?? [] };
@@ -6995,7 +7642,8 @@ function gameView(world,{agendaDay}={}) {
     target: row.proposal ? visibleNames[row.proposal.id] : undefined, peer: row.proposal?.id,
     time: row.type === 'visit' ? row.start - now : row.end - now, cost: row.cost + (row.fare ?? 0),
     item: row.item ? catalog[row.item].title : undefined, itemId: row.item, useItem: row.useItem, practice: row.practice,
-    talk: row.proposal?.talk, variant: row.variant, label: lifestyleLabel(row), durations: row.durations,
+    talk: row.proposal?.talk, variant: row.variant, label: row.program?.label??lifestyleLabel(row), durations: row.durations,
+    program:row.program?.role,
     restriction:clothingRule(world,self,row.type,row.subject,row.place)
   }));
   const visibleRow = row => {
@@ -7039,6 +7687,7 @@ function gameView(world,{agendaDay}={}) {
     .sort((a,b) => a.at - b.at)[0];
   const requestView = request => ({ serial: request.serial, kind:request.kind, fromId:request.from,
     from: world.people[request.from - 1].name, type: request.plan?.proposal.type ?? request.purpose,
+    slot: request.slot && {start:request.slot.start,end:request.slot.end,place:world.places[request.slot.place].name},
     until: request.expires, unavailable: request.kind === 'gathering' ? gatheringInvitationReason(world,request) : undefined,
     spoken: (player.dialogue ?? []).findLast(row => row.kind === 'invitation' && row.event === request.serial) });
   return { revision: player.revision, day, weather: world.weather, place: self.position, dailyLife: Boolean(world.dailyLife),
@@ -7050,8 +7699,11 @@ function gameView(world,{agendaDay}={}) {
         comfort: state.comfort<44?'不太舒适':null, hygiene:self.bodyCare?.hygiene<60?'需要洗漱':null },
       appearance: { ...self.appearance }, age:self.enrollment.age, reading:self.identity?.reading, enrollment: self.enrollment.status },
     mode: self.mode ? { type: self.mode.type, end: self.mode.end, start:self.mode.start, group: self.mode.group,
-      label:lifestyleLabel(self.mode), stoppable: playerCanStop(self.mode) } : null,
+      label:self.mode.program?.label??lifestyleLabel(self.mode), stoppable: playerCanStop(self.mode) } : null,
     request: player.pending ? requestView(player.pending) : null,
+    graduation: world.rules.livingBalance && self.enrollment.status==='alumni' ?
+      self.enrollment.transitions.find(row=>row.state==='graduated')?.at : undefined,
+    campus:world.rules.campusLife?campusView(world,self,people,visibleRow):null,
     deferredInvites: (player.deferredInvites ?? []).map(requestView),
     dateActivity:datePeer?{id:self.mode.session,peer:datePeer,name:visibleNames[datePeer],intent:dateSession.proposal.intent,
       topics:Object.keys(self.interests).filter(key=>self.interests[key]>=.52&&!dateSession.date.topics.includes(key)&&self.mode.end-now>=4)}:null,
@@ -7082,6 +7734,17 @@ function gameCommand(world, command) {
   if (command.kind === 'act') return executePlayable(world, command.index, command.revision,command);
   if (command.kind === 'routine') return runRoutine(world,command);
   if (command.kind === 'date') return playerDate(world,command);
+  if(world.rules.campusLife&&['guide','campusFinish','pe'].includes(command.kind)){
+    const player=world.player,person=world.people[player.id-1];
+    if(command.revision!==player.revision)return false;
+    if(command.kind==='pe')return preparePE(world,person);
+    if(command.kind==='campusFinish'){
+      if(person.enrollment.status!=='alumni'||player.pending)return false;
+      player.campusFinished??=world.now;
+    } else player.settings.hideGuide=true;
+    player.revision++;
+    return true;
+  }
   if(command.kind==='routineConfig') {
     if(command.revision!==world.player.revision || !Object.hasOwn(routineDefaults,command.flow) || !Array.isArray(command.steps) ||
        command.steps.length>7 || new Set(command.steps).size!==command.steps.length ||
@@ -7102,6 +7765,53 @@ function gameCommand(world, command) {
     return true;
   }
   return false;
+}
+
+function campusView(world,self,people,visibleRow) {
+  const {player,now}=world;
+  const graduation=self.enrollment.graduatedAt;
+  const nextPE=agenda(self,now).find(row=>row.subject==='pe'&&row.end>now);
+  const program=campusProgram(world,self).map(row=>({...row,place:world.places[row.place].name,
+    completed:Boolean(self.life.program?.[row.key]),progress:row.project?world.school.projects?.[row.project]:null}));
+  return {program,guide:!player.settings.hideGuide&&academicDay(now).day<7,
+    groupPlans:Object.values(world.groupPlans??{}).filter(row=>row.host===self.id).map(row=>({...row,
+      where:world.places[row.place].name,canStart:row.status==='planned'&&self.position===row.place&&
+        !self.mode&&!player.pending&&now>=row.start&&row.end-now>=12})),
+    groupMenu:Object.entries(groupPlanMenu).flatMap(([purpose,data])=>data.places.filter(id=>world.places[id])
+      .map(id=>({purpose,id,name:world.places[id].name}))),
+    pe:self.wardrobe&&nextPE&&nextPE.start-now<=50&&nextPE.end-now>=8?nextPE.start:null,
+    review: graduation===undefined?null:{at:graduation,confirmed:player.campusFinished??null,
+      enrollment:self.enrollment.transitions.map(row=>({...row,place:world.places[row.room]?.name,
+        club:world.school.clubs[row.club]?.title})),
+      terms:self.academic.results.map(row=>({year:row.year,term:row.term,
+        grades:Object.entries(row.grades).map(([id,grade])=>[subjects[id],grade.mark])})),
+      activities:Object.values(self.life.program??{}).filter(row=>row.at<=graduation+DAY)
+        .map(row=>({...row,label:campusRoles[row.role]?.[0]})),
+      earlier:Object.entries(self.life.activities).map(([key,minutes])=>({label:events[key]??key,minutes})),
+      clubChanges:(self.life.clubChanges??[]).map(row=>({at:row.at,club:world.school.clubs[row.club]?.title})),
+      milestones:Object.entries(player.relationshipSummary??{}).flatMap(([id,m])=>
+        people.some(peer=>peer.id===+id)?Object.values(m.first??{}).filter(row=>row.at<=graduation+DAY).map(visibleRow):[]),
+      contacts:people.filter(peer=>player.phone?.contacts[peer.id]).map(({id,name})=>({id,name}))}};
+}
+
+function preparePE(world,person) {
+  const player=world.player;
+  const next=agenda(person,world.now).find(row=>row.subject==='pe'&&row.end>world.now);
+  if(!next||next.start-world.now>50||player.pending||person.mode)return '现在没有可以准备的体育课。';
+  const act=predicate=>{
+    const index=playableChoices(world).findIndex(predicate);
+    return index>=0&&executePlayable(world,index,player.revision);
+  };
+  if(clothingRule(world,person,next.type,'pe',next.place)){
+    if((!onSchoolGround(person.position)||!whereToChange(person))&&
+      !act(row=>row.type==='visit'&&row.place==='hall'))return '暂时无法到达校内更衣地点。';
+    if(player.pending||person.mode)return true;
+    const result=playerService(world,{service:'wardrobe',verb:'dress',outfit:'sport',standard:true,revision:player.revision});
+    if(result!==true&&result!=='已经穿着这套衣物')return result;
+    if(player.pending||person.mode)return true;
+  }
+  return act(row=>row.type===next.type&&row.subject==='pe'&&row.end===next.end)||
+    '已经准备体育服。请在课表时段选择保健体育。';
 }
 
 function runRoutine(world,{revision,flow}) {
@@ -7170,7 +7880,7 @@ function runRoutine(world,{revision,flow}) {
 
 return {routineSteps, defaultPlayer, newGame, openGame, gameSnapshot, gameView, gameCommand};
 })();
-const m36 = (() => {
+const m38 = (() => {
 // Each slot names an already authorized speech act. Braces can only interpolate
 // the visible detail supplied by that act.
 const voices = {
@@ -7284,12 +7994,12 @@ const generalVoice = {
 
 return {voices, generalVoice};
 })();
-const m35 = (() => {
-const {voices, generalVoice} = m36;
-const {profiles} = m17;
-const {sharedActions} = m16;
+const m37 = (() => {
+const {voices, generalVoice} = m38;
+const {profiles} = m19;
+const {sharedActions} = m18;
 const {DAY, events, subjects} = m3;
-const {catalog} = m13;
+const {catalog} = m15;
 
 const groupActions = { study: '学习', lunch: '吃饭', chat: '聊天', club: '做社团练习', outing: '逛呢', walk: '散步' };
 const requestActions = { studyPair: '一起学一会儿', hangout: '一起出去走走', lunch: '一起吃饭' };
@@ -7376,9 +8086,9 @@ function spokenLine(row) {
 
 return {voiceRequirements, factDetail, dialogueMeaning, renderVoice, spokenLine};
 })();
-const m37 = (() => {
-const {exchanges} = m19;
-const {exchangeLabel} = m18;
+const m39 = (() => {
+const {exchanges} = m21;
+const {exchangeLabel} = m20;
 const {events, subjects} = m3;
 
 const disagreement = {
@@ -7443,11 +8153,11 @@ function concreteText(row, playerName) {
 
 return {concreteText};
 })();
-const m34 = (() => {
-const {talkIntents} = m16;
+const m36 = (() => {
+const {talkIntents} = m18;
 const {events} = m3;
-const {factDetail, spokenLine} = m35;
-const {concreteText} = m37;
+const {factDetail, spokenLine} = m37;
+const {concreteText} = m39;
 
 const actionsText = { sleep: '睡觉', meal: '吃饭', move: '通行', class: '上课', exam: '参加考试',
   campusEvent: '参加校园活动', study: '学习', rest: '休息', leisure: '消遣', shop: '购物', sport: '运动',
@@ -7583,13 +8293,14 @@ function roomText(view) {
 
 return {actionsText, intentions, topicsText, groupText, actionText, eventText, eventPresentation, knownFactText, roomText};
 })();
-const m38 = (() => {
-const {actionsText, groupText, intentions, topicsText} = m34;
-const {exchanges} = m19;
+const m40 = (() => {
+const {actionsText, groupText, intentions, topicsText} = m36;
+const {exchanges} = m21;
 const {events, subjects, calendar} = m3;
-const {catalog} = m13;
-const {activityNames} = m21;
-const {clothing} = m23;
+const {catalog} = m15;
+const {activityNames} = m23;
+const {clothing} = m25;
+const {campusRoles} = m4;
 
 const intents = { ...intentions, question: '询问兴趣', courseTalk: '讨论课程', care: '询问近况', familyTalk: '询问家庭生活',
   tasteTalk: '讨论食物', dayTalk: '询问近况', clubTalk: '讨论社团', sharedTalk: '谈共同经历',
@@ -7598,7 +8309,8 @@ const intents = { ...intentions, question: '询问兴趣', courseTalk: '讨论�
   visitCafe:activityNames.visitCafe,visitBookshop:activityNames.visitBookshop,walk:activityNames.walk,pairedReview:activityNames.pairedReview,
   clothesTaste:'询问穿衣偏好',clothesBorrow:'借普通外套',clothesReturn:'归还衣物',clothesGift:'赠送配饰',
   shopClothes:'一起挑衣物', friend:'说说你们的友情', expressInterest:'表达特别关注', confirmDating:'确认是否开始交往',
-  dateWalk:'约会 · 公园散步',dateCafe:'约会 · 一起去咖啡店',holdHands:'询问是否愿意牵手',hug:'询问是否愿意拥抱',
+  dateWalk:'约会 · 公园散步',dateCafe:'约会 · 一起去咖啡店',dateBooks:'约会 · 一起逛书店',
+  readTogether:'共同阅读',shopTogether:'一起购物',walkHome:'放学结伴',holdHands:'询问是否愿意牵手',hug:'询问是否愿意拥抱',
   birthdayTalk:'聊聊生日',birthdayGift:'赠送生日礼物',comfort:'关心她之前提到的疲惫' };
 const stages = { offer: '提出了约定', pending: '约定待答复', declined: '这次约定没有达成',
   agreed: '已确认约定', rescheduled: '收到改期建议', cancelled: '约定已取消',
@@ -7609,6 +8321,7 @@ const moves = { open: '讨论', answer: '回答', follow: '追问', offer: '提�
 const itemVerbs = { buy: '购买了', use: '使用了', consume: '使用了', borrow: '借到了', lend: '借出了',
   gift: '送出了', receivedGift: '收到了', return: '归还了', receiveBack: '收回了' };
 const phoneEvents = { outgoing: '你向{who}发送了消息。', outgoingCheck: '你发消息询问{who}的近况。',
+  birthdaySent:'你向{who}发送了生日祝福。',birthdayIncoming:'{who}向你发送了生日祝福。',
   incoming: '{who}发来了一条消息。', checkReply: '{who}回复了你的近况询问。', noReply: '{who}尚未答复。',
   offer: '你向{who}提出了见面安排。', declined: '{who}拒绝了邀约。', pending: '{who}暂缓答复。',
   counter: '{who}提出了改期。', agreed: '你和{who}确认了约定。', cancelled: '你与{who}的约定已取消。',
@@ -7658,6 +8371,8 @@ function plainFact(row, actor = null) {
 }
 
 function requestText(request) {
+  if (request.kind === 'appointment' && ['dateWalk','dateCafe','dateBooks'].includes(request.type))
+    return request.from + ({dateWalk:'邀请你去公园散步。',dateCafe:'邀请你去咖啡店约会。',dateBooks:'邀请你一起逛书店。'})[request.type];
   if (request.kind === 'appointment') return request.from + '询问你明天下午是否有空。';
   if (request.kind === 'gathering') return request.from + '邀请你参加' + (groupText[request.type] ?? '小组活动') + '。';
   if (request.type === 'confess') return request.from + '向你表达了心意。';
@@ -7738,6 +8453,10 @@ function plainEvent(row) {
   if (row.kind === 'encounter') summary = ({ arrived: who + '到场了。', left: who + '离开了。',
     groupSpoke: '你与' + who + '进行了小组交流。', groupHeard: '你听见' + who + '在小组里发言。' })[row.type];
   if (row.kind === 'schoolEvent') summary = (events[row.event] ?? '校园活动') + '已结束。';
+  if (row.kind === 'campusProgram') summary = '你完成了「'+(campusRoles[row.type]?.[0]??'校园活动')+'」。'+
+    (row.type==='relayRace'?'计时 '+row.result+' 秒。':row.type==='exhibitHost'?'班级进行了'+row.result+'。':
+      row.type==='handover'&&row.result?row.result+'。':'');
+  if (row.kind === 'programTogether') summary = '你和'+who+'共同参加了「'+(campusRoles[row.type]?.[0]??'校园活动')+'」。';
   if (row.kind === 'examResult') summary = '你收到了' + (topicsText[row.subject] ?? '考试') + '的成绩。';
   if (row.kind === 'social' && !row.contextual) {
     if(row.intent?.startsWith('shareInterest:') && row.type==='share') return {summary:'你告诉'+who+'，你喜欢'+topicsText[row.topic]+'。'};
@@ -7759,7 +8478,7 @@ function plainEvent(row) {
       confirmDating:row.outcome==='dating'?'你和'+who+'确认开始交往。':'这次没有确认交往。',
       interest:initiated?'你告诉'+who+'，你格外在意她。':who+'告诉你，她格外在意你。',
       friend:'你和'+who+'谈了彼此的友情。',breakup: '你和' + who + '结束了交往。', commit: '你们确认了共同承诺。',
-      date:'你和'+who+'结束了'+(row.intent==='dateCafe'?'咖啡店':'公园散步')+'约会'+(row.minutes?'，相处 '+row.minutes+' 分钟':'')+'。',
+      date:'你和'+who+'结束了'+(({dateCafe:'咖啡店',dateBooks:'书店'})[row.intent]??'公园散步')+'约会'+(row.minutes?'，相处 '+row.minutes+' 分钟':'')+'。',
       affection:'你和'+who+(row.intent==='hug'?'拥抱了。':'牵了手。'),
       negotiate: '你们协商了相处方式。', studyPair: '你和' + who + '一起学习' + (row.minutes ? '了' + row.minutes + '分钟。' : '。'),
       lunch: '你和' + who + '一起用餐。', conflict: '你和' + who + '发生了争执。', misunderstanding:'这次交流发生了误会。' })[row.type] ??
@@ -7788,8 +8507,8 @@ function phoneText(message) {
 
 return {plainIntent, exchangeIntent, plainFact, requestText, plainEvent, phoneText};
 })();
-const m39 = (() => {
-const {plainEvent, phoneText, requestText} = m38;
+const m41 = (() => {
+const {plainEvent, phoneText, requestText} = m40;
 const {calendar} = m3;
 
 function escapeHtml(value) {
@@ -7915,14 +8634,15 @@ return {escapeHtml, personColor, personName, eventLine, messageLine, invitationL
 })();
 const m1 = (() => {
 const {defaultPlayer, gameCommand, gameSnapshot, gameView, newGame, openGame, routineSteps} = m2;
-const {actionsText, actionText, groupText, intentions, roomText, topicsText} = m34;
-const {exchangeIntent, phoneText, plainEvent, plainFact, plainIntent, requestText} = m38;
-const {exchanges} = m19;
+const {actionsText, actionText, groupText, intentions, roomText, topicsText} = m36;
+const {exchangeIntent, phoneText, plainEvent, plainFact, plainIntent, requestText} = m40;
+const {exchanges} = m21;
 const {calendar, DAY} = m3;
-const {activityNames} = m21;
-const {aesthetics, casualStyles, hairColors, hairStyles} = m24;
-const {outfitLabels, slots: clothingSlots} = m23;
-const {escapeHtml: esc, eventLine, invitationLine, messageLine, personName, readGameFile, recentEvents, renderSegments, savePreview} = m39;
+const {campusRoles} = m4;
+const {activityNames} = m23;
+const {aesthetics, casualStyles, hairColors, hairStyles} = m26;
+const {outfitLabels, slots: clothingSlots} = m25;
+const {escapeHtml: esc, eventLine, invitationLine, messageLine, personName, readGameFile, recentEvents, renderSegments, savePreview} = m41;
 
 const tabs = { scene: '眼前', map: '地图', people: '人物', day: '日程', phone: '手机', notices: '公告',
   study: '学业', club: '社团', bag: '背包', wardrobe:'衣橱', money: '钱包', talks: '交谈记录', save: '存档' };
@@ -7974,6 +8694,7 @@ function mountGame(root, storage) {
   let world = storage.read() ?? null;
   let tab = 'scene', peer = null, phonePeer = null, meetingType = 'studyPair', replaceSlot = null, fields = defaultPlayer(), message = '';
   let more = false, garmentFilter = '', active = true;
+  let editGroup=null;
   let settings={scale:'standard',density:'standard',colors:true,motion:true,favorites:[],relationshipHints:'major',...storage.preferences?.()};
   let agendaDate=null, peopleSearch='', archiveLimit=25, appointmentOpen=false, profileId=null, confirmation=null;
   let view;
@@ -7987,7 +8708,7 @@ function mountGame(root, storage) {
       '" data-intent="' + esc(entry.intent) + '" data-peer="' + esc(entry.peer) + '" data-talk-topic="' + esc(entry.talk?.topic) +
       '" data-talk-move="' + esc(entry.talk?.move) + '" data-appointment="' + esc(entry.appointment) +
       '" data-item="' + esc(entry.itemId ?? entry.useItem) + '" data-use="' + esc(entry.useItem) + '" data-practice="' + esc(entry.practice) +
-      '" data-variant="' + esc(entry.variant) + (entry.restriction ? '" disabled aria-describedby="uniform-help-'+entry.index : '') +
+      '" data-program="' + esc(entry.program) + '" data-variant="' + esc(entry.variant) + (entry.restriction ? '" disabled aria-describedby="uniform-help-'+entry.index : '') +
       '" title="' + esc(entry.where + ' · ' + entry.time + ' 分钟' +
       (entry.cost ? ' · ¥' + entry.cost : '')) + '"') +
       (entry.kind==='visit' ? (entry.cost?'<small>¥'+entry.cost+'</small>':'') : '<small>' +
@@ -8065,8 +8786,8 @@ function mountGame(root, storage) {
           '<option value="sport">运动</option></select></label> ' +
         button('group','接话','data-id="' + g.id + '" data-verb="speak"')) :
         g.canJoin ? button('group',g.type === 'lunch' ? '一起用餐' : '加入','data-id="' + g.id + '" data-verb="join"') : '') + '</div>').join('');
-    const choices = view.choices.filter(a => a.kind !== 'visit' && a.kind !== 'social' && a.place === view.place);
-    const nearby = view.choices.filter(a => a.kind !== 'visit' && a.kind !== 'social' && a.place !== view.place);
+    const choices = view.choices.filter(a => !a.program && a.kind !== 'visit' && a.kind !== 'social' && a.place === view.place);
+    const nearby = view.choices.filter(a => !a.program && a.kind !== 'visit' && a.kind !== 'social' && a.place !== view.place);
     const appointments = view.choices.filter(a => a.appointment);
     const inPerson = view.choices.filter(a => a.peer === selected()?.id && a.peer && !a.appointment);
     const routes = new Map(view.choices.filter(a => a.kind === 'visit').map(a => [a.place,a]));
@@ -8074,12 +8795,17 @@ function mountGame(root, storage) {
     const quick=focusedRoutine();
     const date=view.dateActivity;
     const datePanel=date?'<section class="person-actions">'+heading('正在约会')+'<p>你和'+personName(date.peer,date.name)+
-      '正在'+(date.intent==='dateCafe'?'咖啡店见面':'公园散步')+'。</p><div class="form-actions">'+
+      '正在'+(({dateCafe:'咖啡店见面',dateBooks:'一起逛书店'})[date.intent]??'公园散步')+'。</p><div class="form-actions">'+
       date.topics.map(topic=>button('date-action','聊聊自己的'+topicsText[topic]+'兴趣','data-id="'+date.id+'" data-verb="'+topic+'"')).join('')+
       button('date-action','提前结束约会','data-id="'+date.id+'" data-verb="leave"')+'</div></section>':'';
     return '<div class="scene-layout"><section class="scene-main"><div class="scene-head">' + heading(view.where, view.mode ? '进行中 · ' + (view.mode.label ?? norm(view.mode.type)) +
         ' · 剩余 ' + Math.max(0,view.mode.end - view.day.day * DAY - view.day.local) + ' 分钟' : '') +
       (view.dailyLife ? (persons?'<p class="scene-count">这里有 '+view.near.length+' 名学生。</p>':'') : '<p>' + esc(roomText(view)) + '</p>') + requestPanel()+
+      (view.graduation!=null?'<p class="quiet">你已于 '+esc(calendar(view.graduation).date)+
+        ' 毕业，仍可联系朋友和自由行动。</p>'+(view.campus?.review?button('jump','三年校园回顾','data-target-tab="review"'):''):'')+
+      (view.campus?.guide?'<details><summary>新生提示</summary><p>用地图前往教室，行动才会推进时间。人物页可以查看已知同学，日程页显示课程及预约。交换联系方式后可从手机约见，存档页可导出进度。</p>'+
+        button('campus-guide','关闭新生提示')+'</details>':'')+
+      (view.campus?.pe!=null&&!view.mode&&!view.request?button('campus-pe','准备体育服并去上课'):'')+
       '<div class="scene-tools">'+(view.wardrobe?.canDress && !view.mode ? button('wardrobe-page','衣橱') : '')+
       (quick?button('routine',routineNames[quick],'data-flow="'+quick+'" class="primary"'):'')+
       (view.mode?button('continue','继续当前活动','class="primary"'):
@@ -8087,7 +8813,7 @@ function mountGame(root, storage) {
       (!view.mode && view.store.length?button('jump','本店商品','data-target-tab="bag"'):'')+
       (!view.mode&&view.nextAgenda?button('wait','等到下一项安排','data-next="true" data-minutes="'+
         Math.min(DAY,view.nextAgenda.at-(view.day.day*DAY+view.day.local))+'"'):'')+'</div></div><div class="scene-content">'+
-      datePanel+(group ? heading('正在进行')+group : '')+
+      datePanel+campusPanel()+(group ? heading('正在进行')+group : '')+
       (persons ? '<div class="scene-people">'+heading('在场人物')+'<div class="people-line">' + persons + '</div></div>' : '') +
       (adjacent.length && !view.mode ? heading('相邻地点') + '<div class="action-grid">' + adjacent.map(r =>
         routes.has(r.id) ? action(routes.get(r.id)) : '<small>' + esc(r.name + ' · ' + (r.restriction || '暂时无法前往')) + '</small>').join('') + '</div>' : '') +
@@ -8114,6 +8840,35 @@ function mountGame(root, storage) {
         button('until','确认等候') + '</div>' : '') +(view.wardrobe && !view.mode && !view.request ? routines() : '') +
       '</div></section><aside class="scene-rail"><div class="rail-status">'+railStatus+'</div>'+timeline+'</aside></div>';
   }
+  function campusPanel(){
+    if(!view.campus?.program.length)return '';
+    const choices=view.choices.filter(row=>row.program);
+    return '<section class="person-actions">'+heading('今日活动')+ol(view.campus.program.map(row=>
+      esc(clock(row.from)+'–'+clock(row.to)+' · '+row.place+' · '+row.label+(row.cost?' · ¥'+row.cost:'')+
+        (row.completed?' · 已完成':'')+(row.progress?' · 班级准备 '+row.progress.work+' 分钟，材料 '+row.progress.materials+' 份':''))))+
+      (choices.length?cards(choices):'')+'</section>';
+  }
+  function review(){
+    const r=view.campus?.review;
+    if(!r)return heading('三年校园回顾')+'<p>毕业后可在此查看经历。</p>';
+    const relationships=view.people.flatMap(person=>{
+      const identities=person.connection.identities.filter(identity=>/朋友|友情|恋人/.test(identity));
+      return identities.length?[personName(person.id,person.name)+' · '+esc(identities.join('、'))]:[];
+    });
+    return heading('三年校园回顾',calendar(r.at).date)+heading('就读经历')+
+      ol(r.enrollment.map(x=>esc(calendar(x.at).date+' · '+({admitted:'入学',promoted:'升年级',graduated:'毕业'})[x.state]+
+        ' · '+x.place+(x.club?' · '+x.club:''))))+heading('课程和社团')+
+      ol(r.terms.map(t=>esc(t.year+' 学年 · 第 '+t.term+' 学期 · '+t.grades.map(([s,m])=>s+' '+m).join('、'))))+
+      ol(r.clubChanges.map(x=>esc(calendar(x.at).date+' · '+(x.club??'离开社团'))))+heading('实际参加的活动')+
+      ol([...r.earlier.map(x=>esc(x.label+' · '+x.minutes+' 分钟')),
+        ...r.activities.map(x=>esc(calendar(x.at).date+' · '+x.label+' · '+x.minutes+' 分钟'))])+heading('共同经历')+
+      ol(r.milestones.map(x=>esc(calendar(x.at).date+' · ')+(x.who?personName(x.whoId,x.who)+' · ':'')+
+        esc(campusRoles[x.type]?.[0]??({close:'建立亲密友情',friend:'双方确认友情',linked:'交换联系方式'})[x.type]??plainIntent(x.type))))+
+      (relationships.length?heading('目前已知的关系')+ol(relationships):'')+heading('可以继续联系的人')+
+      ol(r.contacts.map(x=>button('jump',x.name,'data-target-tab="phone"')))+
+      (r.confirmed==null?button('campus-finish','确认校园阶段结束'):'<p>校园阶段已经确认。你可以继续自由活动。</p>')+
+      button('jump','保存或导出毕业进度','data-target-tab="save"');
+  }
   function logMarkup(row) {
     const minute=Number.isSafeInteger(row.at)?calendar(row.at):null;
     return '<div class="event-line '+row.priority+'">'+(minute?'<time>'+
@@ -8134,6 +8889,7 @@ function mountGame(root, storage) {
       const reply=(word,answer,style='')=>button('reply',word,id+' data-answer="'+answer+'" '+style);
       return '<section class="request" role="region" aria-label="待回应邀请"><div class="section-title"><h2>'+
         personName(r.fromId,r.from)+'</h2><span>'+(view.request?'待回应':'暂缓的邀请')+'</span></div><p>'+renderSegments(invitationLine(r))+'</p>'+
+        (r.slot?'<p>'+esc(calendar(r.slot.start).date+' '+clock(r.slot.start)+' 至 '+clock(r.slot.end)+' · '+r.slot.place)+'</p>':'')+
         (r.unavailable?'<p>'+esc(r.unavailable)+'</p>':r.until!=null?'<p>最迟可在 '+clock(r.until)+' 回应。</p>':'')+
         '<div class="form-actions">'+(r.unavailable?reply('知道了','decline'):reply(r.type==='breakup'?'确认结束交往':'接受','accept','class="primary"')+
         (r.type==='breakup'?'':(view.request?reply('先不答应','later'):'')+reply('拒绝','decline')))+'</div></section>';
@@ -8238,11 +8994,37 @@ function mountGame(root, storage) {
         ' · ' + ({ pending:'待答复', agreed:'已确认', engaged:'进行中' })[entry.status]) + (entry.canCancel ?
         ' ' + button('cancelAppointment', '当面取消', 'data-id="' + entry.id + '"') : '') +
         (entry.contact && entry.status === 'agreed' ? ' ' + button('edit-meeting','改约','data-id="' + entry.id + '"') +
-          button('phone-action','发消息取消','data-phone-action="cancel" data-person="' + entry.peer + '" data-id="' + entry.id + '"') : '')));
+          button('phone-action','发消息取消','data-phone-action="cancel" data-person="' + entry.peer + '" data-id="' + entry.id + '"') : ''))) + groupPlans();
+  }
+  function groupPlans(){
+    if(!view.campus)return '';
+    const plans=view.campus.groupPlans;
+    const selected=plans.find(item=>item.id===editGroup);
+    const status={accept:'答应',decline:'婉拒',busy:'时间或条件不合适'};
+    const states={planned:'待集合',started:'已开始',missed:'未成行',cancelled:'已取消'};
+    const purposes={study:'共同学习',chat:'小组聊天',outing:'公园出游'};
+    return heading('多人活动')+ol(plans.map(item=>esc(calendar(item.start).date+' '+clock(item.start)+' · '+item.where+' · '+states[item.status])+
+      '<p>'+Object.entries(item.responses).map(([id,reply])=>personName(id,view.people.find(p=>p.id===+id)?.name??'联系人')+
+        ' '+esc(status[reply])).join('、')+'</p>'+
+      (item.status==='planned'?button('campus-group-edit','修改安排','data-id="'+item.id+'"')+
+        button('campus-group-cancel','取消','data-id="'+item.id+'"'):'')+
+      (item.canStart?button('campus-group-start','与已到场者开始','data-id="'+item.id+'"'):'') ))+
+      (view.phone.contacts.length<2?'<p>交换两位同学的联系方式后可创建安排。</p>':
+        '<details'+(selected?' open':'')+'><summary>安排多人活动</summary><form id="campus-group-form" class="phone-form">'+
+        '<label>项目与地点 <select name="site">'+options(view.campus.groupMenu.map(({purpose,id,name})=>
+          ({id:purpose+'/'+id,name:purposes[purpose]+' · '+name})), selected&&selected.purpose+'/'+selected.place)+'</select></label>'+
+        '<label>日期 <input name="date" type="date" required value="'+esc(calendar(selected?.start??((view.day.day+1)*DAY)).date)+'"></label>'+
+        '<label>时间 <input name="time" type="time" required value="'+(selected?clock(selected.start):'15:45')+'"></label>'+
+        '<label>时长 <input name="duration" type="number" min="20" max="60" value="'+(selected?.duration??35)+'" required></label>'+
+        '<fieldset><legend>邀请两至四人</legend>'+view.phone.contacts.map(p=>'<label><input name="peer" type="checkbox" value="'+p.id+'"'+
+          (selected?.responses[p.id]?' checked':'')+'>'+esc(p.name)+'</label>').join('')+'</fieldset>'+
+        '<button type="submit">'+(selected?'发送改约':'发送邀请')+'</button></form></details>');
   }
   function mobilePhone() {
     const contacts = [...view.phone.contacts].sort((a,b)=>(b.last?.at??b.since)-(a.last?.at??a.since));
     const target = contacts.find(p => p.id === phonePeer) ?? contacts[0];
+    const birthdaySent=target&&view.phone.messages.some(row=>row.other===target.id&&
+      row.type==='birthdaySent'&&calendar(row.at).day===view.day.day);
     const replace = view.slots.find(s => s.id === replaceSlot);
     const availableMeetings=view.phone.meetings.filter(m=>target?.date||!m.purpose.startsWith('date'));
     const optionsForPurpose = availableMeetings.find(row => row.purpose === meetingType)??availableMeetings[0];
@@ -8262,11 +9044,13 @@ function mountGame(root, storage) {
         (target.unread ? button('phone-read','标为已读','data-person="' + target.id + '"') : '') +
         button('profile','关系资料','data-person="'+target.id+'"')+
         button('phone-action','发送问候','data-phone-action="note" data-person="' + target.id + '"') +
-        button('phone-action','询问近况','data-phone-action="check" data-person="' + target.id + '"') + '</div></div>'+
+        button('phone-action','询问近况','data-phone-action="check" data-person="' + target.id + '"') +
+        (target.birthday&&!birthdaySent?button('phone-action','发送生日祝福','data-phone-action="birthday" data-person="'+target.id+'"'):'')+'</div></div>'+
         '<details class="compose"'+(appointmentOpen||replace?' open':'')+'><summary>'+(replace?'改约':'提出约定')+
         '</summary><form id="phone-meeting" class="phone-form">' +
         '<label>活动 <select name="purpose" id="phone-purpose">' + options(availableMeetings.map(p => ({ id:p.purpose,
-          name:({ studyPair:'共同学习',hangout:'见面或散步',lunch:'一起用餐',dateWalk:'约会 · 公园散步',dateCafe:'约会 · 咖啡店（每人 ¥580）' })[p.purpose] })),optionsForPurpose?.purpose) + '</select></label>' +
+          name:({ studyPair:'共同学习',hangout:'见面或散步',lunch:'一起用餐',dateWalk:'约会 · 公园散步',dateCafe:'约会 · 咖啡店（每人 ¥580）',
+            dateBooks:'约会 · 一起逛书店',readTogether:'共同阅读',shopTogether:'一起购物',walkHome:'放学结伴' })[p.purpose] })),optionsForPurpose?.purpose) + '</select></label>' +
         '<label>日期 <input name="date" type="date" min="' + view.day.date + '" value="' + (replace?.date ?? tomorrow) + '" required></label>' +
         '<label>时间 <input name="time" type="time" value="' + (replace ? clock(replace.at) : '17:30') + '" required></label>' +
         '<label>地点 <select name="place">' + options(optionsForPurpose?.places ?? [],replace?.placeId) + '</select></label>' +
@@ -8409,7 +9193,7 @@ function mountGame(root, storage) {
       (view.spending.length?heading('累计支出')+view.spending.map(([a,b])=>row(a,'¥'+b.toLocaleString('zh-CN'))).join(''):'');
   }
   function page() {
-    const views = {scene,map,people,day:agenda,phone:mobilePhone,notices,talks,save:saves,club:clubs,bag,wardrobe,study,money};
+    const views = {scene,map,people,day:agenda,phone:mobilePhone,notices,talks,save:saves,club:clubs,bag,wardrobe,study,money,review};
     const next=view.slots.find(entry=>entry.status==='agreed'&&entry.at>=view.day.day*DAY+view.day.local);
     const upcoming=view.nextAgenda;
     const schedule=next&&(!upcoming||next.at<=upcoming.at)?
@@ -8457,18 +9241,27 @@ function mountGame(root, storage) {
   }
   function act(command) {
     if (!world) return;
+    const previousRevision = world.player.revision;
     const valid = gameCommand(world, { revision: view.revision, ...command });
     if (typeof valid === 'string') message = valid + '。';
     else if (!valid) message = '这个行动此刻无法执行。下面已更新可做的事。';
-    else {
-      message = '';
-      saveChanged();
-    }
+    else message = '';
+    if (valid === true || world.player.revision !== previousRevision) saveChanged();
   }
   function ask(title,body,apply) {
     confirmation={title,body,apply};
   }
   root.addEventListener('submit', event => {
+    if(event.target.id==='campus-group-form'){
+      event.preventDefault();
+      const f=new FormData(event.target),[purpose,place]=f.get('site').split('/');
+      const start=(Date.parse(f.get('date')+'T'+f.get('time')+':00Z')-Date.UTC(2026,3,8))/60000;
+      act({kind:'service',service:'groupPlan',verb:'create',purpose,place,start,duration:+f.get('duration'),
+        ids:f.getAll('peer').map(Number),replaces:editGroup??undefined});
+      if(!message)editGroup=null;
+      render();
+      return;
+    }
     if(event.target.matches('.routine-form')) {
       event.preventDefault();
       act({kind:'routineConfig',flow:event.target.dataset.flow,steps:new FormData(event.target).getAll('step').filter(Boolean)});
@@ -8487,7 +9280,7 @@ function mountGame(root, storage) {
     }
     if (event.target.id !== 'new-student') return;
     event.preventDefault();
-    world = newGame(Object.fromEntries(new FormData(event.target)),{wardrobe:true,relationships:true});
+    world = newGame(Object.fromEntries(new FormData(event.target)),{wardrobe:true,relationships:true,balance:true,livingBalance:true,campusLife:true});
     tab = 'scene';
     message = '';
     saveChanged();
@@ -8510,7 +9303,7 @@ function mountGame(root, storage) {
     }
     if (event.target.id !== 'game-import' || !event.target.files[0]) return;
     try {
-      world = openGame(readGameFile(await event.target.files[0].text()),{wardrobe:true,relationships:true});
+      world = openGame(readGameFile(await event.target.files[0].text()),{wardrobe:true,relationships:true,balance:true,livingBalance:true,campusLife:true});
       tab = 'scene';
       message = '已读取存档。';
       saveChanged();
@@ -8628,6 +9421,14 @@ function mountGame(root, storage) {
       target: +(control.dataset.target ?? root.querySelector('[data-group-target="' + id + '"]')?.value),
       topic: root.querySelector('[data-group-topic="' + id + '"]')?.value, exchangeMove: control.dataset.exchangeMove });
     else if(command==='date-action')act({kind:'date',id:+id,topic:verb});
+    else if(command==='campus-guide')act({kind:'guide'});
+    else if(command==='campus-pe')act({kind:'pe'});
+    else if(command==='campus-finish')act({kind:'campusFinish'});
+    else if(command==='campus-group-edit')editGroup=+id;
+    else if(command==='campus-group-cancel'||command==='campus-group-start'){
+      act({kind:'service',service:'groupPlan',verb:command.endsWith('start')?'start':'cancel',id:+id});
+      if(!message&&command.endsWith('start'))tab='scene';
+    }
     else if (command === 'randomize') {
       const names = ['水野织音','秋山遥','杉原叶月','西原燕'];
       fields = { ...defaultPlayer(), name: names[Math.floor(Math.random() * names.length)], height: 149 + Math.floor(Math.random() * 20),
@@ -8642,7 +9443,7 @@ function mountGame(root, storage) {
     else if (command === 'load-manual' || command === 'load-auto') {
       try {
         const text = storage.load(command.slice(5));
-        if (text) { world = openGame(text,{wardrobe:true,relationships:true}); tab = 'scene'; message = '已读档。'; saveChanged(); }
+        if (text) { world = openGame(text,{wardrobe:true,relationships:true,balance:true,livingBalance:true,campusLife:true}); tab = 'scene'; message = '已读档。'; saveChanged(); }
         else message = '这一栏还没有存档。';
       } catch (error) { message = error.message; }
     } else if (command === 'export' || command === 'export-talks') {
@@ -8665,7 +9466,7 @@ return {mountGame};
 const m0 = (() => {
 const {mountGame} = m1;
 const {openGame} = m2;
-const {VERSION} = m25;
+const {VERSION} = m27;
 
 Config.history.maxStates = 1;
 Config.saves.id = 'yuri-campus-player';
@@ -8684,9 +9485,13 @@ Object.assign(l10nStrings, {
 
 let live = null;
 const key = name => 'yuri-campus-v040-' + name;
+const packedPrefix = 'lz:';
+const pack = text => text ? packedPrefix + LZString.compressToUTF16(text) : text;
+const unpack = text => typeof text === 'string' && text.startsWith(packedPrefix) ?
+  LZString.decompressFromUTF16(text.slice(packedPrefix.length)) : text;
 const storage = {
   read() {
-    try { return live ? openGame(live,{ wardrobe:true,relationships:true }) : null; }
+    try { return live ? openGame(live,{ wardrobe:true,relationships:true,balance:true,livingBalance:true,campusLife:true }) : null; }
     catch { return null; }
   },
   write(serialized, auto) {
@@ -8694,11 +9499,11 @@ const storage = {
     if (auto && serialized) storage.store('auto', serialized);
   },
   store(name, value) {
-    try { localStorage.setItem(key(name), value); return true; }
+    try { localStorage.setItem(key(name), pack(value)); return true; }
     catch { return false; }
   },
   load(name) {
-    try { return localStorage.getItem(key(name)); }
+    try { return unpack(localStorage.getItem(key(name))); }
     catch { return null; }
   },
   preferences() {
@@ -8712,7 +9517,7 @@ const storage = {
   native() { document.querySelector('#menu-item-saves a')?.click(); }
 };
 Save.onSave.add(slot => {
-  slot.state.history[slot.state.index].variables.playerGame = live;
+  slot.state.history[slot.state.index].variables.playerGame = pack(live);
 });
 $(document).on(':dialogopened', () => {
   const body=document.querySelector('#ui-dialog-body.saves');
@@ -8731,7 +9536,7 @@ document.addEventListener('click',event=>{
   if(!window.confirm(text)){event.preventDefault();event.stopImmediatePropagation();}
 },true);
 $(document).on(':passageend', () => {
-  live = State.variables.playerGame ?? null;
+  live = unpack(State.variables.playerGame) ?? null;
   mountGame(document.querySelector('#game-root'), storage);
 });
 
