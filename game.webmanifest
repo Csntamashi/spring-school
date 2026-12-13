@@ -1,7 +1,7 @@
 {
   "id": "./game.html",
-  "name": "春日课表",
-  "short_name": "春日课表",
+  "name": "花坂女子高等学校",
+  "short_name": "花坂女高",
   "lang": "zh-CN",
   "start_url": "./game.html",
   "scope": "./",
